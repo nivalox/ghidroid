@@ -13,7 +13,12 @@ class LineEditor {
 public:
   std::function<std::vector<std::string>(const std::string &line, const std::string &word)> complete;
 
-  bool read(const std::string &prompt, std::string &line) {
+  bool read(const std::string &prompt, std::string &line, bool record = true) {
+    size_t shown = 0;  // prompt width without color codes
+    for (size_t i = 0; i < prompt.size(); i++) {
+      if (prompt[i] == 27) while (i < prompt.size() && prompt[i] != 'm') i++;
+      else shown++;
+    }
     termios old;
     if (!isatty(0) || tcgetattr(0, &old)) return (bool)std::getline(std::cin, line);
     termios raw = old;
@@ -25,10 +30,10 @@ public:
     auto draw = [&]() {  // scroll sideways so long lines never wrap on a phone
       winsize w{};
       int cols = (ioctl(1, TIOCGWINSZ, &w) == 0 && w.ws_col) ? w.ws_col : 80;
-      size_t room = cols > (int)prompt.size() + 2 ? cols - prompt.size() - 1 : 10;
+      size_t room = cols > (int)shown + 2 ? cols - shown - 1 : 10;
       size_t from = pos > room - 1 ? pos - (room - 1) : 0;
       std::string out = "\r\x1b[K" + prompt + line.substr(from, room) + "\r\x1b[" +
-                        std::to_string(prompt.size() + pos - from) + "C";
+                        std::to_string(shown + pos - from) + "C";
       std::cout << out << std::flush;
     };
     auto key = [](char &c) { return ::read(0, &c, 1) == 1; };
@@ -54,7 +59,7 @@ public:
             while (n < common.size() && n < x.size() && common[n] == x[n]) n++;
             common.resize(n);
           }
-          if (m.size() == 1 && common.find(' ') == std::string::npos) common += ' ';
+          if (m.size() == 1 && common.find(' ') == std::string::npos && common.back() != '/') common += ' ';
           if (common.size() > word.size()) { line.replace(s, pos - s, common); pos = s + common.size(); }
           else if (m.size() > 1) {
             std::cout << "\n";
@@ -77,7 +82,7 @@ public:
     }
     std::cout << "\n" << std::flush;
     tcsetattr(0, TCSANOW, &old);
-    if (ok && !line.empty()) hist.push_back(line);
+    if (ok && record && !line.empty()) hist.push_back(line);
     return ok;
   }
 };

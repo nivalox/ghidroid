@@ -14,26 +14,35 @@ SLABASE := xml marshal space float address pcoderaw translate opcodes metatype g
 SPECS := processors/AARCH64/AARCH64.sla processors/ARM/ARM8_le.sla \
   processors/x86/x86.sla processors/x86/x86-64.sla
 
+# SIMPLE=1 (build.sh --simplified) hides commands and prints one marker per step
+Q := $(if $(SIMPLE),@)
+STEP = $(if $(SIMPLE),@printf '@@STEP %s\n' '$(notdir $@)')
+
 all: ghidroid $(SPECS)
 
 obj:
-	mkdir -p obj
+	$(Q)mkdir -p obj
 obj/%.o: decompiler/%.cc | obj
-	$(CXX) $(FLAGS) -c $< -o $@
-obj/ghidroid.o: src/ghidroid.cc src/elfimage.hh src/lineedit.hh | obj
-	$(CXX) $(FLAGS) -c $< -o $@
+	$(STEP)
+	$(Q)$(CXX) $(FLAGS) -c $< -o $@
+obj/ghidroid.o: src/ghidroid.cc $(wildcard src/*.hh) | obj
+	$(STEP)
+	$(Q)$(CXX) $(FLAGS) -c $< -o $@
 
 sleighc: $(addprefix obj/,$(addsuffix .o,$(sort $(SLABASE) $(COMPILER))))
-	$(CXX) $^ -o $@ -lz
+	$(STEP)
+	$(Q)$(CXX) $^ -o $@ -lz
 ghidroid: obj/ghidroid.o $(addprefix obj/,$(addsuffix .o,$(ENGINE)))
-	$(CXX) $^ -o $@ -lz
+	$(STEP)
+	$(Q)$(CXX) $^ -o $@ -lz
 %.sla: %.slaspec sleighc
-	./sleighc $< $@
+	$(STEP)
+	$(Q)./sleighc $< $@
 
 install: all
-	mkdir -p $(PREFIX)/share/ghidroid $(PREFIX)/bin
-	cp -r ghidroid processors $(PREFIX)/share/ghidroid/
-	ln -sf $(PREFIX)/share/ghidroid/ghidroid $(PREFIX)/bin/ghidroid
+	$(Q)mkdir -p $(PREFIX)/share/ghidroid $(PREFIX)/bin
+	$(Q)cp -r ghidroid processors $(PREFIX)/share/ghidroid/
+	$(Q)ln -sf $(PREFIX)/share/ghidroid/ghidroid $(PREFIX)/bin/ghidroid
 clean:
 	rm -rf obj ghidroid sleighc processors/*/*.sla
 .PHONY: all install clean

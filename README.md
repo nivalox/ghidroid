@@ -8,23 +8,43 @@ interactive shell for Android `.so` files. No Java needed.
     pkg install -y git
     git clone https://github.com/nivalox/ghidroid
     cd ghidroid
-    bash build.sh
+    bash build.sh --simplified     # progress bar; drop the flag for full output
 
 Clone inside `$HOME`, not `/sdcard` (which cannot run programs). Use `JOBS=1 bash build.sh`
 if Android kills the compiler for using too much memory.
 
 To update:
 
-    cd ~/ghidroid && git pull && make clean && bash build.sh
+    cd ~/ghidroid && git pull && make clean && bash build.sh --simplified
 
 ## Use
 
-    unzip app.apk 'lib/arm64-v8a/*' -d app
-    ghidroid app/lib/arm64-v8a/libfoo.so
-    ghidroid libfoo.so -c "d JNI_OnLoad"      # one-shot
+    ghidroid                      # menu
+    ghidroid libfoo.so
+    ghidroid libfoo.so -c export  # one-shot
+    unzip app.apk 'lib/arm64-v8a/*' -d app   # get libs out of an APK
 
-Type `help` inside the shell. Typical flow: `info`, `jni`, `d <name>`,
-`strings key`, `xrefs str:key`, `export all.c`.
+Pick a menu number or type a command (`help` lists them).
+
+### Output folder
+
+Files go to `~/ghidroid-out/<library>/`. To change it (run `termux-setup-storage` first):
+
+    set outdir /storage/emulated/0/Ghidroid
+
+The setting is remembered. `save <func>` writes one function, `> name` saves any
+command's output, and a name containing `/` is used as a path.
+
+### Export
+
+    export              # .txt and .zip
+    export txt
+    export zip
+
+The zip holds one `.c` file per function plus `functions.txt`, `imports.txt` and
+`strings.txt`. Ctrl-C cancels and keeps what was done.
+
+Colors: `set color off`, `--no-color` or `NO_COLOR=1`.
 
 ## What works
 

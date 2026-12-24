@@ -1,15 +1,20 @@
 // Ghidroid: interactive command-line front end to Ghidra's decompiler for Android .so files.
+#include <dirent.h>
 #include <climits>
 #include <memory>
 #include <sstream>
 #include "libdecomp.hh"
 #include "sleigh_arch.hh"
 #include "grammar.hh"
+#include "override.hh"
 #include "elfimage.hh"
 #include "lineedit.hh"
+#include "ui.hh"
 
 using namespace ghidra;
 using std::cout;
+
+static ui::Settings settings;
 
 class ElfLoader : public LoadImage {
 public:
@@ -122,7 +127,7 @@ struct RefScan : public PcodeEmit {
   std::map<uint64_t, std::set<uint64_t>> &refs;
   std::set<uint64_t> calls;
   std::map<std::pair<AddrSpace *, uint64_t>, uint64_t> known;
-  uint64_t pc = 0;
+  uint64_t pc = 0, jump = 0;  // jump: where this instruction branches unconditionally
   RefScan(ElfImage &i, std::map<uint64_t, std::set<uint64_t>> &r) : img(i), refs(r) {}
   void ref(uint64_t a) { if (img.valid(a)) refs[a].insert(pc); }
   bool value(const VarnodeData &v, uint64_t &out) {
@@ -139,8 +144,13 @@ struct RefScan : public PcodeEmit {
     return true;
   }
   void dump(const Address &, OpCode op, VarnodeData *out, VarnodeData *in, int4 n) override {
+    if (op == CPUI_BRANCHIND) { uint64_t t; if (value(in[0], t)) jump = t; return; }
     if (op == CPUI_CALL || op == CPUI_BRANCH || op == CPUI_CBRANCH) {
-      if (in[0].space->getName() == "ram") { ref(in[0].offset); if (op == CPUI_CALL) calls.insert(in[0].offset); }
+      if (in[0].space->getName() == "ram") {
+        ref(in[0].offset);
+        if (op == CPUI_CALL) calls.insert(in[0].offset);
+        if (op == CPUI_BRANCH) jump = in[0].offset;
+      }
       return;
     }
     uint64_t a = 0, b = 0, r = 0;
@@ -148,7 +158,7 @@ struct RefScan : public PcodeEmit {
     if (op == CPUI_LOAD) {
       if (value(in[1], a)) {
         ref(a);
-        if (out && img.within(img.ro, a) | img.within(img.code, a)) { r = img.read(a, out->size); have = true; }
+        if (out && out->size <= 8 && (img.within(img.ro, a) || img.within(img.code, a))) { r = img.read(a, out->size); have = true; }
       }
     } else if (n == 1) {
       if (value(in[0], a) && (op == CPUI_COPY || op == CPUI_INT_ZEXT)) { r = a; have = true; }
@@ -165,6 +175,7 @@ struct RefScan : public PcodeEmit {
       }
     } else for (int i = 0; i < n; i++) value(in[i], a);
     if (!out) return;
+    have = have && out->size <= 8;
     if (out->space->getName() == "ram") ref(out->offset);
     if (have) {
       if (out->size < 8) r &= (1ULL << (8 * out->size)) - 1;
@@ -233,18 +244,25 @@ class Session {
 
 public:
   explicit Session(const string &path) {
+    ui::Bar bar("loading", 100);
     img.load(path);
+    bar.set(20);
     arch.reset(new ElfArch(img, &errors));
     DocumentStorage store;
     arch->init(store);
     arch->readonlypropagate = true;
+    bar.set(45);
     if (img.machine == 40) {
       std::map<uint64_t, bool> m = img.modes;
       for (auto &f : img.funcs) if (!m.count(f.first)) m[f.first] = f.second.thumb;
       arch->context->setVariableDefault("TMode", 1);
       for (auto &e : m) arch->context->setVariable("TMode", addr(e.first), e.second);
     }
-    for (auto &f : img.funcs) addFunction(f.first, f.second);
+    size_t done = 0;
+    for (auto &f : img.funcs) {
+      addFunction(f.first, f.second);
+      bar.set(50 + 40 * ++done / img.funcs.size());
+    }
     for (auto &o : img.objs) {
       try {
         Datatype *t = arch->types->getBase(1, TYPE_UNKNOWN);
@@ -262,7 +280,9 @@ public:
 
   void addFunction(uint64_t a, const Func &f) {
     Funcdata *fd = global()->addFunction(addr(a), f.name)->getFunction();
-    for (const char *n : NORETURN) if (f.raw == n) fd->getFuncProto().setNoReturn(true);
+    bool stops = f.raw.find("__throw_") != string::npos;  // std::__throw_length_error etc.
+    for (const char *n : NORETURN) stops |= f.raw == n;
+    if (stops) fd->getFuncProto().setNoReturn(true);
     if (!f.plt) return;
     for (const char *p : PROTOS) {
       string d = p;
@@ -328,6 +348,22 @@ public:
     return std::min<uint64_t>(n, 4096);
   }
 
+  // A jump to another function's entry is a tail call, not part of this function
+  void markTailCalls(Funcdata *fd, uint64_t a) {
+    std::map<uint64_t, std::set<uint64_t>> unused;
+    RefScan rs(img, unused);
+    for (uint64_t p = a, stop = a + sizeOf(a); p < stop && img.valid(p);) {
+      rs.pc = p;
+      rs.jump = 0;
+      int len;
+      try { len = arch->translate->oneInstruction(rs, addr(p)); }
+      catch (LowlevelError &) { len = img.machine == 183 ? 4 : img.machine == 40 ? 2 : 1; }
+      if (rs.jump && (rs.jump < a || rs.jump >= stop) && img.funcs.count(rs.jump))
+        fd->getOverride().insertFlowOverride(addr(p), "callreturn");
+      p += len > 0 ? len : 1;
+    }
+  }
+
   string decompile(uint64_t a) {
     if (!img.within(img.code, a)) throw std::runtime_error("not a code address (imports have no body)");
     if (!img.funcs.count(a)) {
@@ -338,6 +374,12 @@ public:
       addFunction(a, f);
     }
     Funcdata *fd = function(a);
+    struct Release {  // free analysis memory even when decompiling fails
+      ElfArch *arch;
+      Funcdata *fd;
+      ~Release() { arch->clearAnalysis(fd); }
+    } release{arch.get(), fd};
+    markTailCalls(fd, a);
     perform(fd);
     const string &raw = img.funcs[a].raw;
     bool jni = raw.compare(0, 5, "Java_") == 0;
@@ -364,7 +406,6 @@ public:
     std::ostringstream s;
     arch->print->setOutputStream(&s);
     arch->print->docFunction(fd);
-    arch->clearAnalysis(fd);
     return s.str();
   }
 
@@ -388,9 +429,13 @@ public:
 
   void scan() {
     if (scanned) return;
-    cout << "scanning code for references (first time only)...\n" << std::flush;
+    ui::Bar bar("scanning refs", img.funcs.size());
+    size_t done = 0;
+    refs.clear();
     RefScan rs(img, refs);
     for (auto &f : img.funcs) {
+      bar.set(++done);
+      if (ui::interrupted) throw std::runtime_error("cancelled");
       if (f.second.plt || !img.within(img.code, f.first)) continue;
       rs.known.clear();
       for (uint64_t a = f.first, stop = a + sizeOf(a); a < stop && img.valid(a);) {
@@ -437,13 +482,15 @@ public:
     return o;
   }
 
+  static string addrText(uint64_t a) { return ui::paint(ui::ADDR, hex(a)); }
+
   void xrefsTo(uint64_t target) {
     auto it = refs.find(target);
-    if (it == refs.end()) { cout << "  no direct references found\n"; return; }
+    if (it == refs.end()) { cout << ui::paint(ui::DIM, "  no direct references found") << "\n"; return; }
     for (uint64_t from : it->second) {
       auto f = img.funcs.upper_bound(from);
-      cout << "  " << hex(from);
-      if (f != img.funcs.begin()) { --f; cout << "  in " << f->second.name; }
+      cout << "  " << addrText(from);
+      if (f != img.funcs.begin()) { --f; cout << "  in " << ui::paint(ui::NAME, f->second.name); }
       cout << "\n";
     }
   }
@@ -455,41 +502,116 @@ public:
     return m;
   }
 
-  void list(const string &filter, int kind) {  // 0 all, 1 exports
+  void list(const string &filter, bool exportsOnly) {
     size_t n = 0;
     for (auto &f : img.funcs) {
-      if (f.second.plt || (kind == 1 && !f.second.exported)) continue;
+      if (f.second.plt || (exportsOnly && !f.second.exported)) continue;
       if (f.second.name.find(filter) == string::npos && f.second.raw.find(filter) == string::npos) continue;
-      cout << hex(f.first) << "  " << f.second.name << "\n";
+      cout << addrText(f.first) << "  " << ui::paint(ui::NAME, f.second.name) << "\n";
       n++;
     }
-    cout << n << " functions\n";
+    cout << ui::paint(ui::OK, std::to_string(n) + " functions") << "\n";
   }
 
   void info() {
     size_t exp = 0, plt = 0;
     for (auto &f : img.funcs) { exp += f.second.exported; plt += f.second.plt; }
-    cout << img.path << "\nABI " << img.abi << ", image base " << hex(ElfImage::BASE) << "\n"
-         << img.funcs.size() - plt << " functions (" << exp << " exported), " << img.imports.size()
-         << " imports, " << natives.size() << " registered natives\n";
+    auto row = [](const string &k, const string &v) { cout << ui::paint(ui::TYPE, k) << v << "\n"; };
+    row("file     ", img.path);
+    row("abi      ", img.abi + "  (base " + hex(ElfImage::BASE) + ")");
+    row("funcs    ", std::to_string(img.funcs.size() - plt) + " (" + std::to_string(exp) + " exported)");
+    row("imports  ", std::to_string(img.imports.size()));
+    row("natives  ", std::to_string(natives.size()) + " registered");
+    row("output   ", libDir(false));
+  }
+
+  string libName() const {
+    string n = img.path.substr(img.path.rfind('/') + 1);
+    if (n.size() > 3 && n.compare(n.size() - 3, 3, ".so") == 0) n.resize(n.size() - 3);
+    return ui::safeName(n);
+  }
+
+  // <outdir>/<library name>, created on demand
+  string libDir(bool create = true) const {
+    string d = ui::expand(settings.outdir) + "/" + libName();
+    if (create && !ui::makeDirs(d)) throw std::runtime_error("cannot create folder " + d);
+    return d;
+  }
+
+  // Bare names go in the library's folder; paths containing '/' are used as given
+  string outPath(const string &p) const {
+    return p.find('/') == string::npos ? libDir() + "/" + p : ui::expand(p);
+  }
+
+  void exportAll(bool txt, bool zip, const string &path) {
+    string txtPath = outPath(path.empty() || !txt ? libName() + ".txt" : path);
+    string zipPath = outPath(path.empty() || txt ? libName() + ".zip" : path);
+    std::ofstream out;
+    ui::Zip z;
+    if (txt) { out.open(txtPath); if (!out) throw std::runtime_error("cannot write " + txtPath); }
+    if (zip && !z.open(zipPath)) throw std::runtime_error("cannot write " + zipPath);
+    vector<uint64_t> todo;
+    for (auto &f : img.funcs) if (!f.second.plt && img.within(img.code, f.first)) todo.push_back(f.first);
+    size_t bad = 0, done = 0, group = todo.size() / 60000 + 1;  // zip holds at most 65535 files
+    string pending, pendingName;
+    bool zipOk = true;
+    {
+      ui::Bar bar("exporting", todo.size());
+      for (uint64_t a : todo) {
+        if (ui::interrupted) break;
+        string code;
+        try { code = "// " + hex(a) + decompile(a); }
+        catch (std::exception &e) { code = "// " + hex(a) + " failed: " + e.what() + "\n"; bad++; }
+        catch (LowlevelError &e) { code = "// " + hex(a) + " failed: " + e.explain + "\n"; bad++; }
+        if (txt) out << code << "\n";
+        if (zip) {
+          if (pending.empty()) pendingName = "functions/" + hex(a) + "_" + ui::safeName(img.funcs[a].name) + ".c";
+          pending += code;
+          if (done % group == group - 1) { zipOk &= z.add(pendingName, pending); pending.clear(); }
+        }
+        bar.set(++done);
+      }
+    }
+    if (zip) {
+      if (!pending.empty()) zipOk &= z.add(pendingName, pending);
+      string fl, im, st;
+      for (auto &f : img.funcs) if (!f.second.plt) fl += hex(f.first) + "  " + f.second.name + "\n";
+      for (auto &i : img.imports) im += demangle(i) + "\n";
+      for (auto &s : strings("")) st += hex(s.first) + "  " + escape(s.second) + "\n";
+      zipOk &= z.add("functions.txt", fl) && z.add("imports.txt", im) && z.add("strings.txt", st);
+      zipOk &= z.close();
+    }
+    if (txt) { out.close(); if (out.fail()) throw std::runtime_error("writing " + txtPath + " failed (storage full?)"); }
+    if (!zipOk) throw std::runtime_error("writing " + zipPath + " failed (storage full?)");
+    cout << ui::paint(ui::interrupted ? ui::ERR : ui::OK,
+                      (ui::interrupted ? "cancelled after " : "exported ") + std::to_string(done) + "/" +
+                          std::to_string(todo.size()) + " functions, " + std::to_string(bad) + " failed") << "\n";
+    if (txt) cout << "  " << ui::paint(ui::STR, txtPath) << "\n";
+    if (zip) cout << "  " << ui::paint(ui::STR, zipPath) << "\n";
   }
 
   void run(const string &cmd, const string &arg, const string &rest) {
     if (cmd == "info") info();
-    else if (cmd == "funcs" || cmd == "f") list(arg, 0);
-    else if (cmd == "exports") list(arg, 1);
-    else if (cmd == "imports") { for (auto &s : img.imports) if (s.find(arg) != string::npos) cout << demangle(s) << "\n"; }
-    else if (cmd == "sections") {
+    else if (cmd == "funcs" || cmd == "f") list(rest, false);
+    else if (cmd == "exports") list(rest, true);
+    else if (cmd == "imports") {
+      for (auto &s : img.imports)
+        if (s.find(rest) != string::npos) cout << ui::paint(ui::NAME, demangle(s)) << "\n";
+    } else if (cmd == "sections") {
       for (auto &s : img.secs)
-        if (s.flags & 2) cout << hex(ElfImage::BASE + s.addr) << "  " << hex(s.size) << "  " << s.name << "\n";
+        if (s.flags & 2)
+          cout << addrText(ElfImage::BASE + s.addr) << "  " << ui::paint(ui::NUM, hex(s.size)) << "  " << s.name << "\n";
     } else if (cmd == "strings") {
-      for (auto &s : strings(rest)) cout << hex(s.first) << "  \"" << escape(s.second) << "\"\n";
+      for (auto &s : strings(rest)) cout << addrText(s.first) << "  " << ui::paint(ui::STR, "\"" + escape(s.second) + "\"") << "\n";
     } else if (cmd == "jni") {
+      size_t n = 0;
       for (auto &f : img.funcs)
         if (!f.second.plt && (f.second.raw.compare(0, 5, "Java_") == 0 || f.second.raw.compare(0, 4, "JNI_") == 0))
-          cout << hex(f.first) << "  " << f.second.raw << "\n";
-      for (auto &n : natives) cout << hex(n.fn) << "  " << n.name << n.sig << "  [registered]\n";
-    } else if (cmd == "d" || cmd == "decompile") cout << decompile(resolve(rest));
+          cout << addrText(f.first) << "  " << ui::paint(ui::NAME, f.second.raw) << "\n", n++;
+      for (auto &v : natives)
+        cout << addrText(v.fn) << "  " << ui::paint(ui::NAME, v.name) << ui::paint(ui::TYPE, v.sig) << "  [registered]\n", n++;
+      if (!n) cout << ui::paint(ui::DIM, "no JNI functions in this library") << "\n";
+    } else if (cmd == "d" || cmd == "decompile") cout << ui::highlight(decompile(resolve(rest)));
     else if (cmd == "s" || cmd == "disas") {
       std::istringstream in(rest);
       string what; int n = 0;
@@ -499,7 +621,7 @@ public:
       scan();
       if (arg.compare(0, 4, "str:") == 0) {
         for (auto &s : strings(rest.substr(4))) {
-          cout << hex(s.first) << " \"" << escape(s.second) << "\"\n";
+          cout << addrText(s.first) << " " << ui::paint(ui::STR, "\"" + escape(s.second) + "\"") << "\n";
           xrefsTo(s.first);
         }
       } else xrefsTo(arg.compare(0, 2, "0x") == 0 ? std::stoull(arg, nullptr, 16) : resolve(rest));
@@ -508,15 +630,15 @@ public:
       string at; int n = 64;
       in >> at >> n;
       uint64_t a = std::stoull(at, nullptr, 16);
-      for (int i = 0; i < n && img.valid(a + i); i += 8) {
-        string text;
-        cout << std::hex << a + i << " ";
+      for (int i = 0; i < n && img.valid(a + i) && !ui::interrupted; i += 8) {
+        string bytes, text;
         for (int j = 0; j < 8 && i + j < n; j++) {
           unsigned char c = img.read(a + i + j, 1);
-          cout << (c < 16 ? " 0" : " ") << (int)c;
+          const char *d = "0123456789abcdef";
+          bytes += string(" ") + d[c >> 4] + d[c & 15];
           text += c >= 32 && c < 127 ? (char)c : '.';
         }
-        cout << std::dec << "  " << text << "\n";
+        cout << addrText(a + i) << ui::paint(ui::NUM, bytes) << "  " << ui::paint(ui::STR, text) << "\n";
       }
     } else if (cmd == "rename") {
       std::istringstream in(rest);
@@ -528,47 +650,111 @@ public:
       img.funcs[a].name = to;
       img.funcs[a].named = true;
       addFunction(a, img.funcs[a]);
+      cout << ui::paint(ui::OK, "renamed to " + to) << "\n";
     } else if (cmd == "proto") {
       size_t sp = rest.find(' ');
       if (sp == string::npos) throw std::runtime_error("usage: proto <func> int4 name(char *s);");
       setProto(function(resolve(arg)), rest.substr(sp + 1));
+      cout << ui::paint(ui::OK, "prototype set") << "\n";
+    } else if (cmd == "save") {
+      if (rest.empty()) throw std::runtime_error("usage: save <func|0xaddr>");
+      uint64_t a = resolve(rest);
+      string code = decompile(a);
+      string path = libDir() + "/" + ui::safeName(img.funcs[a].name) + "_" + hex(a) + ".c";
+      std::ofstream out(path);
+      if (!(out << "// " << hex(a) << code).flush()) throw std::runtime_error("cannot write " + path);
+      cout << ui::paint(ui::OK, "saved ") << ui::paint(ui::STR, path) << "\n";
     } else if (cmd == "export") {
-      std::ofstream out(rest);
-      if (!out) throw std::runtime_error("cannot write " + rest);
-      vector<uint64_t> todo;
-      for (auto &f : img.funcs) if (!f.second.plt && img.within(img.code, f.first)) todo.push_back(f.first);
-      size_t bad = 0, i = 0;
-      for (uint64_t a : todo) {
-        cout << "\r" << ++i << "/" << todo.size() << std::flush;
-        try { out << "// " << hex(a) << decompile(a); }
-        catch (std::exception &e) { out << "// " << hex(a) << " failed: " << e.what() << "\n"; bad++; }
-        catch (LowlevelError &e) { out << "// " << hex(a) << " failed: " << e.explain << "\n"; bad++; }
+      string path = rest.size() > arg.size() ? rest.substr(arg.size() + 1) : "";
+      if (arg.empty() || arg == "all" || arg == "both") exportAll(true, true, "");
+      else if (arg == "txt") exportAll(true, false, path);
+      else if (arg == "zip") exportAll(false, true, path);
+      else {
+        bool zip = rest.size() > 4 && rest.compare(rest.size() - 4, 4, ".zip") == 0;
+        exportAll(!zip, zip, rest);
       }
-      cout << "\nwrote " << rest << " (" << bad << " failed)\n";
-    } else cout << "unknown command, try: help\n";
+    } else cout << ui::paint(ui::ERR, "unknown command") << ", try: help or menu\n";
   }
 };
 
-static const char *HELP =
-  "info | sections | imports [text]\n"
-  "funcs [text] | exports [text]\n"
-  "jni                JNI exports and RegisterNatives\n"
-  "d <func|0xaddr>    decompile to C\n"
-  "s <func|0xaddr> [n]  disassemble\n"
-  "strings [text]\n"
-  "xrefs <func|0xaddr|str:text>\n"
-  "x <0xaddr> [n]     hex dump\n"
-  "rename <func> <new>\n"
-  "proto <func> <C prototype;>\n"
-  "export <file.c>    decompile everything\n"
-  "open <file.so> | quit\n"
-  "Add '> file' to save any output. Tab completes names.\n";
+static void help() {
+  static const char *H[][2] = {
+    {"menu", "show the menu"}, {"open <file.so>", "load a library"}, {"info", "summary"},
+    {"sections", ""}, {"imports [text]", ""}, {"funcs [text]", ""}, {"exports [text]", ""},
+    {"jni", "JNI functions"}, {"d <func|0xaddr>", "decompile"}, {"s <func> [n]", "disassemble"},
+    {"strings [text]", ""}, {"xrefs <func|str:text>", "who uses it"}, {"x <0xaddr> [n]", "hex dump"},
+    {"rename <func> <new>", ""}, {"proto <func> <C;>", "set prototype"}, {"save <func>", "save one function"},
+    {"export", "all code as txt + zip"}, {"export txt|zip [file]", ""}, {"set", "show settings"},
+    {"set outdir <folder>", "where files go"}, {"set color on|off", ""}, {"quit", ""}};
+  for (auto &h : H) {
+    string c = h[0];
+    cout << ui::paint(ui::TYPE, c) << (*h[1] ? string(c.size() < 22 ? 22 - c.size() : 1, ' ') : "")
+         << ui::paint(ui::DIM, h[1]) << "\n";
+  }
+  cout << ui::paint(ui::DIM, "Add '> name' to save any output. Tab completes.") << "\n";
+}
+
+struct Item { const char *key, *label, *cmd, *ask; };
+static const Item MENU[] = {
+  {"1", "Open library", "open", "path to .so: "}, {"2", "Info", "info", nullptr},
+  {"3", "Functions", "funcs", "filter (empty = all): "}, {"4", "Exports", "exports", "filter (empty = all): "},
+  {"5", "JNI", "jni", nullptr}, {"6", "Decompile", "d", "function or 0xaddr: "},
+  {"7", "Disassemble", "s", "function or 0xaddr: "}, {"8", "Strings", "strings", "filter (empty = all): "},
+  {"9", "Xrefs", "xrefs", "function or str:text: "}, {"10", "Export txt+zip", "export", nullptr},
+  {"11", "Save function", "save", "function or 0xaddr: "}, {"12", "Output folder", "set outdir", "folder: "},
+  {"h", "Help", "help", nullptr}, {"q", "Quit", "quit", nullptr}};
+
+static void menu() {
+  ui::banner();
+  const size_t n = sizeof MENU / sizeof *MENU;
+  for (size_t i = 0; i < n; i++) {
+    string key = MENU[i].key, label = MENU[i].label;
+    cout << "  " << string(2 - key.size(), ' ') << ui::paint(ui::NUM, key) << "  " << label;
+    if (i % 2 == 0 && i + 1 < n) cout << string(16 - label.size(), ' ');
+    else cout << "\n";
+  }
+  cout << "\n" << ui::paint(ui::DIM, "Pick a number or type a command.") << "\n";
+}
+
+static vector<string> pathCompletions(const string &word) {
+  vector<string> m;
+  size_t slash = word.rfind('/');
+  string dir = slash == string::npos ? "" : word.substr(0, slash + 1);
+  string base = word.substr(dir.size());
+  DIR *d = opendir(dir.empty() ? "." : ui::expand(dir).c_str());
+  if (!d) return m;
+  while (dirent *e = readdir(d)) {
+    string name = e->d_name;
+    if (name == "." || name == ".." || name.compare(0, base.size(), base)) continue;
+    struct stat st;
+    bool isDir = stat(ui::expand(dir + name).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    m.push_back(dir + name + (isDir ? "/" : ""));
+  }
+  closedir(d);
+  return m;
+}
+
+static void onInterrupt(int) {
+  if (ui::interrupted) _exit(130);  // second Ctrl-C quits
+  ui::interrupted = 1;
+}
 
 int main(int argc, char **argv) {
-  if (argc < 2 || string(argv[1]) == "-h" || string(argv[1]) == "--help") {
-    cout << "usage: ghidroid lib.so [-c \"command\"]...\n\n" << HELP;
-    return argc < 2;
+  settings.load();
+  if (getenv("NO_COLOR")) ui::color = false;
+  string lib;
+  vector<string> commands;
+  for (int i = 1; i < argc; i++) {
+    string a = argv[i];
+    if (a == "-h" || a == "--help") {
+      cout << "usage: ghidroid [lib.so] [--no-color] [-c \"command\"]...\n\n";
+      help();
+      return 0;
+    } else if (a == "--no-color") ui::color = false;
+    else if (a == "-c" && i + 1 < argc) commands.push_back(argv[++i]);
+    else lib = a;
   }
+  signal(SIGINT, onInterrupt);
   char self[PATH_MAX];
   ssize_t len = readlink("/proc/self/exe", self, sizeof self - 1);
   string dir(self, len > 0 ? len : 0);
@@ -578,24 +764,38 @@ int main(int argc, char **argv) {
 
   std::unique_ptr<Session> session;
   int status = 0;
-  auto guard = [&](const std::function<void()> &fn) {
-    try { fn(); return; }
-    catch (LowlevelError &e) { cout << "error: " << e.explain << "\n"; }
-    catch (DecoderError &e) { cout << "error: " << e.explain << "\n"; }
-    catch (std::exception &e) { cout << "error: " << e.what() << "\n"; }
+  auto fail = [&](const string &what) {
+    cout << ui::paint(ui::ERR, "error: ") << what << "\n";
     status = 1;
   };
-  guard([&]() { session.reset(new Session(argv[1])); });
-  if (!session) return 1;
+  auto guard = [&](const std::function<void()> &fn) {
+    try { fn(); }
+    catch (LowlevelError &e) { fail(e.explain); }
+    catch (DecoderError &e) { fail(e.explain); }
+    catch (std::exception &e) { fail(e.what()); }
+  };
+  auto open = [&](const string &path) {
+    guard([&]() {
+      std::unique_ptr<Session> next(new Session(ui::expand(path)));
+      session = std::move(next);
+    });
+  };
 
   auto execute = [&](string line) {
+    ui::interrupted = 0;
     std::ofstream redirect;
     std::streambuf *old = nullptr;
     size_t gt = line.rfind(" > ");
     if (gt != string::npos && line.compare(0, 6, "proto ")) {
-      redirect.open(line.substr(gt + 3));
-      if (!redirect) { cout << "error: cannot write that file\n"; status = 1; return true; }
+      string target = line.substr(gt + 3);
+      guard([&]() {
+        string path = session ? session->outPath(target) : ui::expand(target);
+        redirect.open(path);
+        if (!redirect) throw std::runtime_error("cannot write " + path);
+      });
+      if (!redirect.is_open()) return true;
       old = cout.rdbuf(redirect.rdbuf());
+      ui::redirecting = true;
       line.resize(gt);
     }
     std::istringstream in(line);
@@ -605,35 +805,81 @@ int main(int argc, char **argv) {
     while (!rest.empty() && rest.back() == ' ') rest.pop_back();
     arg = rest.substr(0, rest.find(' '));
     bool go = !(cmd == "q" || cmd == "quit" || cmd == "exit");
-    if (cmd == "help" || cmd == "?") cout << HELP;
-    else if (cmd == "open") guard([&]() {
-      std::unique_ptr<Session> next(new Session(rest));
-      session = std::move(next);
-      session->info();
-    });
-    else if (go && !cmd.empty()) guard([&]() { session->run(cmd, arg, rest); });
-    if (old) cout.rdbuf(old);
+    if (!go || cmd.empty()) {}
+    else if (cmd == "help" || cmd == "?" || cmd == "h") help();
+    else if (cmd == "menu" || cmd == "m") menu();
+    else if (cmd == "open") {
+      Session *before = session.get();
+      open(rest);
+      if (session.get() != before) session->info();
+    } else if (cmd == "set") {
+      string value = rest.size() > arg.size() ? rest.substr(arg.size() + 1) : "";
+      if (arg == "outdir" && !value.empty()) {
+        if (value[0] != '/' && value[0] != '~') {
+          char cwd[PATH_MAX];
+          if (getcwd(cwd, sizeof cwd)) value = string(cwd) + "/" + value;
+        }
+        if (!ui::makeDirs(ui::expand(value))) fail("cannot create that folder");
+        else {
+          settings.outdir = value;
+          if (!settings.save()) fail("cannot save settings");
+          else cout << ui::paint(ui::OK, "output folder: ") << value << "\n";
+        }
+      } else if (arg == "color" && (value == "on" || value == "off")) {
+        ui::color = value == "on";
+        if (!settings.save()) fail("cannot save settings");
+        else cout << ui::paint(ui::OK, "color " + value) << "\n";
+      } else if (arg.empty()) {
+        cout << ui::paint(ui::TYPE, "outdir  ") << settings.outdir << "\n"
+             << ui::paint(ui::TYPE, "color   ") << (ui::color ? "on" : "off") << "\n";
+      } else fail("usage: set outdir <folder> | set color on|off");
+    } else if (!session) fail("open a library first: open <file.so> (or menu option 1)");
+    else guard([&]() { session->run(cmd, arg, rest); });
+    if (old) {
+      cout.rdbuf(old);
+      ui::redirecting = false;
+    }
     return go;
   };
 
-  if (argc > 2) {
-    for (int i = 2; i + 1 < argc; i += 2)
-      if (string(argv[i]) == "-c") execute(argv[i + 1]);
+  if (!lib.empty()) open(lib);
+  if (!commands.empty()) {
+    if (!session && !lib.empty()) return 1;
+    for (auto &c : commands) execute(c);
     return status;
   }
-  cout << "Ghidroid (Ghidra decompiler)\n";
-  session->info();
-  cout << "Type help for commands.\n";
+  menu();
+  if (session) session->info();
+
   LineEditor ed;
+  bool wantPath = false;
   ed.complete = [&](const string &l, const string &w) {
-    if (l.find(' ') != string::npos) return session->completions(w);
+    string first = l.substr(0, l.find(' '));
+    if (wantPath || first == "open" || l.compare(0, 11, "set outdir ") == 0) return pathCompletions(w);
+    if (l.find(' ') != string::npos) return session ? session->completions(w) : vector<string>();
     vector<string> m;
-    for (const char *c : {"info", "sections", "imports", "funcs", "exports", "jni", "decompile", "disas",
-                          "strings", "xrefs", "rename", "proto", "export", "open", "quit", "help"})
+    for (const char *c : {"menu", "open", "info", "sections", "imports", "funcs", "exports", "jni", "decompile",
+                          "disas", "strings", "xrefs", "rename", "proto", "save", "export", "set", "help", "quit"})
       if (string(c).compare(0, w.size(), w) == 0) m.push_back(c);
+    if (session) for (auto &f : session->completions(w)) if (!w.empty()) m.push_back(f);
     return m;
   };
+  string prompt = ui::colored() ? "\x1b[1;36mghidroid\x1b[0m> " : "ghidroid> ";
   string line;
-  while (ed.read("ghidroid> ", line) && execute(line)) {}
+  while (ed.read(prompt, line)) {
+    for (const Item &it : MENU) {
+      if (line != it.key) continue;
+      line = it.cmd;
+      if (!it.ask) break;
+      string answer;
+      wantPath = line == "open" || line == "set outdir";
+      bool ok = ed.read(it.ask, answer, false);
+      wantPath = false;
+      if (!ok || (answer.empty() && string(it.ask).find("empty") == string::npos)) line.clear();
+      else if (!answer.empty()) line += " " + answer;
+      break;
+    }
+    if (!execute(line)) break;
+  }
   return 0;
 }

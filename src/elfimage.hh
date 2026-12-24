@@ -52,7 +52,7 @@ public:
   bool valid(uint64_t a, uint64_t n = 1) const { return a >= BASE && a - BASE < mem.size() && n <= end() - a; }
   uint64_t read(uint64_t a, int n) const {
     uint64_t v = 0;
-    if (valid(a, n)) memcpy(&v, &mem[a - BASE], n);  // all supported targets are little endian
+    if (n > 0 && n <= 8 && valid(a, n)) memcpy(&v, &mem[a - BASE], n);  // all supported targets are little endian
     return v;
   }
   void write(uint64_t a, uint64_t v) { if (valid(a, ptr)) memcpy(&mem[a - BASE], &v, ptr); }
