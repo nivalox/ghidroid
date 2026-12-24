@@ -9,7 +9,8 @@ SIMPLE=
 for arg in "$@"; do
   case "$arg" in
     --simplified|-s) SIMPLE=1 ;;
-    *) echo "usage: bash build.sh [--simplified]"; exit 1 ;;
+    --detail) SIMPLE= ;;  # full output, the default
+    *) echo "usage: bash build.sh [--simplified|--detail]"; exit 1 ;;
   esac
 done
 

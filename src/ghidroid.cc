@@ -1,5 +1,11 @@
 // Ghidroid: interactive command-line front end to Ghidra's decompiler for Android .so files.
 #include <dirent.h>
+#include <poll.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <cerrno>
+#include <chrono>
 #include <climits>
 #include <memory>
 #include <sstream>
@@ -10,9 +16,47 @@
 #include "elfimage.hh"
 #include "lineedit.hh"
 #include "ui.hh"
+#include "detail.hh"
+#include <iomanip>
 
 using namespace ghidra;
 using std::cout;
+using std::cerr;
+
+static string secsText(double s) {
+  char b[32];
+  snprintf(b, sizeof b, "%.2fs", s);
+  return b;
+}
+struct Timer {
+  std::chrono::steady_clock::time_point t = std::chrono::steady_clock::now();
+  double lap() {
+    auto now = std::chrono::steady_clock::now();
+    double s = std::chrono::duration<double>(now - t).count();
+    t = now;
+    return s;
+  }
+};
+struct PcodeText : public PcodeEmit {
+  const Translate *tr;
+  vector<string> lines;
+  PcodeText(const Translate *t) : tr(t) {}
+  string var(const VarnodeData &v) {
+    string space = v.space->getName();
+    if (space == "register") {
+      string r = tr->getRegisterName(v.space, v.offset, v.size);
+      if (!r.empty()) return r;
+    }
+    return (space == "const" ? "" : space + ":") + hexs(v.offset) + ":" + std::to_string(v.size);
+  }
+  void dump(const Address &, OpCode op, VarnodeData *out, VarnodeData *in, int4 n) override {
+    string s = out ? var(*out) + " = " : "";
+    s += get_opname(op);
+    for (int4 i = 0; i < n; i++)
+      s += string(i ? ", " : " ") + (i == 0 && (op == CPUI_LOAD || op == CPUI_STORE) ? "[ram]" : var(in[i]));
+    lines.push_back(s);
+  }
+};
 
 static ui::Settings settings;
 
@@ -193,6 +237,7 @@ class Session {
   vector<Native> natives;
   Datatype *envType = nullptr, *vmType = nullptr;
   bool scanned = false;
+  vector<std::pair<string, double>> stages;  // load timings
 
   Address addr(uint64_t a) { return Address(arch->getDefaultCodeSpace(), a); }
   Scope *global() { return arch->symboltab->getGlobalScope(); }
@@ -245,12 +290,15 @@ class Session {
 public:
   explicit Session(const string &path) {
     ui::Bar bar("loading", 100);
+    Timer timer;
     img.load(path);
+    stages.push_back({"parse ELF", timer.lap()});
     bar.set(20);
     arch.reset(new ElfArch(img, &errors));
     DocumentStorage store;
     arch->init(store);
     arch->readonlypropagate = true;
+    stages.push_back({"load processor", timer.lap()});
     bar.set(45);
     if (img.machine == 40) {
       std::map<uint64_t, bool> m = img.modes;
@@ -276,6 +324,7 @@ public:
     vmType = interfaceType("JNIInvokeInterface", {"reserved", "reserved", "reserved", "DestroyJavaVM",
       "AttachCurrentThread", "DetachCurrentThread", "GetEnv", "AttachCurrentThreadAsDaemon"});
     findNatives();
+    stages.push_back({"symbols, types, natives", timer.lap()});
   }
 
   void addFunction(uint64_t a, const Func &f) {
@@ -406,25 +455,242 @@ public:
     std::ostringstream s;
     arch->print->setOutputStream(&s);
     arch->print->docFunction(fd);
-    return s.str();
+    if (!ui::detail) return s.str();
+    return describe(a) + s.str() + "\n// disassembly\n" + listing(a);
   }
 
-  void disassemble(uint64_t a, int count) {
+  // Child process: decompiles todo[from..] and sends each result up the pipe
+  [[noreturn]] void worker(const vector<uint64_t> &todo, size_t from, int fd) {
+    signal(SIGINT, SIG_IGN);  // the parent handles Ctrl-C
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    unsigned long long pages = 0;
+    std::ifstream("/proc/self/statm") >> pages;
+    unsigned long long cap = pages * sysconf(_SC_PAGESIZE) + (1ULL << 30);  // 1 GB of headroom
+    if (pages && cap < (unsigned long long)RLIM_INFINITY) {
+      rlimit lim{(rlim_t)cap, (rlim_t)cap};
+      setrlimit(RLIMIT_AS, &lim);
+    }
+    for (size_t i = from; i < todo.size(); i++) {
+      string text;
+      char ok = 0;
+      bool spent = false;
+      try { text = decompile(todo[i]); ok = 1; }
+      catch (std::bad_alloc &) { text = "ran out of memory"; spent = true; }
+      catch (std::exception &e) { text = e.what(); }
+      catch (LowlevelError &e) { text = e.explain; }
+      catch (DecoderError &e) { text = e.explain; }
+      uint32_t len = text.size();
+      string msg(1, ok);
+      msg.append((const char *)&len, sizeof len);
+      msg += text;
+      for (size_t sent = 0; sent < msg.size();) {
+        ssize_t n = ::write(fd, msg.data() + sent, msg.size() - sent);
+        if (n <= 0) _exit(1);
+        sent += n;
+      }
+      if (spent) _exit(3);  // ask for a fresh process
+    }
+    _exit(0);
+  }
+
+  // Runs the decompiler in a child, so a hang or crash costs one function, not the session.
+  // limit is seconds per function (0 = none).
+  void isolated(const vector<uint64_t> &todo, int limit,
+                const std::function<void(size_t, bool, const string &)> &emit,
+                const std::function<void(size_t, int)> &waiting) {
+    using clock = std::chrono::steady_clock;
+    size_t next = 0;
+    while (next < todo.size() && !ui::interrupted) {
+      int fd[2];
+      if (pipe(fd)) throw std::runtime_error("cannot create a pipe");
+      cout.flush();
+      pid_t pid = fork();
+      if (pid < 0) {
+        ::close(fd[0]);
+        ::close(fd[1]);
+        throw std::runtime_error("cannot start a worker process");
+      }
+      if (pid == 0) {
+        ::close(fd[0]);
+        worker(todo, next, fd[1]);
+      }
+      ::close(fd[1]);
+      string buf;
+      auto start = clock::now();
+      bool timedOut = false;
+      while (next < todo.size() && !ui::interrupted) {
+        pollfd p{fd[0], POLLIN, 0};
+        if (poll(&p, 1, 200) > 0) {
+          char chunk[65536];
+          ssize_t n = ::read(fd[0], chunk, sizeof chunk);
+          if (n == 0 || (n < 0 && errno != EINTR)) break;  // worker ended
+          if (n > 0) buf.append(chunk, n);
+          uint32_t len;
+          while (buf.size() >= 1 + sizeof len) {
+            memcpy(&len, &buf[1], sizeof len);
+            if (buf.size() < 1 + sizeof len + len) break;
+            emit(next++, buf[0], buf.substr(1 + sizeof len, len));
+            buf.erase(0, 1 + sizeof len + len);
+            start = clock::now();
+          }
+        }
+        int secs = std::chrono::duration_cast<std::chrono::seconds>(clock::now() - start).count();
+        if (next >= todo.size()) break;
+        if (limit && secs >= limit) { timedOut = true; break; }
+        waiting(next, secs);
+      }
+      if (timedOut || ui::interrupted) ::kill(pid, SIGKILL);
+      ::close(fd[0]);
+      int status = 0;
+      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      if (ui::interrupted || next >= todo.size()) break;
+      if (timedOut) emit(next++, false, "took longer than " + std::to_string(limit) + " s");
+      else if (!(WIFEXITED(status) && WEXITSTATUS(status) == 3)) emit(next++, false, "the decompiler crashed");
+    }
+  }
+
+  string decompileOne(uint64_t a) {
+    string text;
+    bool ok = false, noted = false;
+    isolated({a}, 0, [&](size_t, bool good, const string &t) { ok = good; text = t; },
+             [&](size_t, int secs) {
+               if (secs < 2 || !isatty(2)) return;
+               fprintf(stderr, "\r\x1b[Kdecompiling %ds (Ctrl-C cancels)", secs);
+               noted = true;
+             });
+    if (noted) fprintf(stderr, "\r\x1b[K");
+    if (ui::interrupted) throw std::runtime_error("cancelled");
+    if (!ok) throw std::runtime_error(text);
+    return text;
+  }
+
+  string funcName(uint64_t a) const {
+    auto it = img.funcs.find(a);
+    return it != img.funcs.end() ? it->second.name : "FUN_" + hex(a).substr(2);
+  }
+
+  // Disassembly as C comments, for functions that could not be decompiled
+  string listing(uint64_t a) {
+    std::ostringstream s;
+    std::streambuf *old = cout.rdbuf(s.rdbuf());
+    bool was = ui::redirecting;
+    ui::redirecting = true;
+    disassemble(a, 0);
+    cout.rdbuf(old);
+    ui::redirecting = was;
+    std::istringstream in(s.str());
+    string out;
+    for (string line; std::getline(in, line);) out += "// " + line + "\n";
+    return out;
+  }
+
+  void disassemble(uint64_t a, int count, bool pcode = false) {
     uint64_t stop = count ? img.end() : a + sizeOf(a);
     for (int i = 0; a < stop && (!count || i < count) && img.valid(a); i++) {
       AsmText t;
       int len;
       try { len = arch->translate->printAssembly(t, addr(a)); }
       catch (LowlevelError &) { t.text = "??"; len = img.machine == 183 ? 4 : img.machine == 40 ? 2 : 1; }
-      cout << std::hex << a << std::dec << "  " << t.text;
+      string mnem = t.text.substr(0, t.text.find(' '));
+      cout << addrText(a) << "  ";
+      if (ui::detail) {
+        string bytes;
+        for (int j = 0; j < len && j < 16; j++) {
+          char b[3];
+          snprintf(b, sizeof b, "%02x", (unsigned)img.read(a + j, 1));
+          bytes += b;
+        }
+        if (bytes.size() < 8) bytes.resize(8, ' ');
+        cout << ui::paint(ui::DIM, bytes) << "  ";
+      }
+      cout << ui::paint(ui::KEY, mnem) << t.text.substr(mnem.size());
       uint64_t v;
       std::istringstream words(t.text);
       for (string w; words >> w;)
         if (w.compare(0, 2, "0x") == 0 && (v = strtoull(w.c_str(), nullptr, 16)) && img.funcs.count(v))
-          cout << "  ; " << img.funcs[v].name;
+          cout << "  " << ui::paint(ui::NAME, "; " + img.funcs[v].name);
       cout << "\n";
+      if (pcode) {
+        PcodeText p(arch->translate);
+        try { arch->translate->oneInstruction(p, addr(a)); }
+        catch (LowlevelError &) { p.lines.push_back("(no p-code)"); }
+        for (auto &l : p.lines) cout << ui::paint(ui::DIM, "      " + l) << "\n";
+      }
       a += len > 0 ? len : 1;
     }
+  }
+
+  // Runs the reference scanner over one function; returns the instruction count
+  size_t walk(RefScan &rs, uint64_t a) {
+    size_t count = 0;
+    for (uint64_t p = a, stop = a + sizeOf(a); p < stop && img.valid(p); count++) {
+      rs.pc = p;
+      rs.jump = 0;
+      for (auto it = rs.known.begin(); it != rs.known.end();)
+        if (it->first.first->getName() == "unique") it = rs.known.erase(it); else ++it;
+      int len;
+      try { len = arch->translate->oneInstruction(rs, addr(p)); }
+      catch (LowlevelError &) { len = img.machine == 183 ? 4 : img.machine == 40 ? 2 : 1; }
+      if (rs.jump && (rs.jump < a || rs.jump >= stop) && img.funcs.count(rs.jump)) rs.calls.insert(rs.jump);
+      p += len > 0 ? len : 1;
+    }
+    return count;
+  }
+
+  // Places that use a function, including calls made through its PLT stub
+  std::set<uint64_t> sitesOf(uint64_t a) {
+    std::set<uint64_t> sites = refs.count(a) ? refs[a] : std::set<uint64_t>();
+    auto f = img.funcs.find(a);
+    if (f != img.funcs.end() && !f->second.plt && !f->second.raw.empty())
+      for (auto &g : img.funcs)
+        if (g.second.plt && g.second.raw == f->second.raw && refs.count(g.first))
+          sites.insert(refs[g.first].begin(), refs[g.first].end());
+    return sites;
+  }
+
+  // Comment block with everything known about a function
+  string describe(uint64_t a) {
+    std::map<uint64_t, std::set<uint64_t>> local;
+    RefScan rs(img, local);
+    size_t insns = walk(rs, a);
+    std::ostringstream o;
+    const string rule = "// " + string(48, '-') + "\n";
+    auto row = [&](const string &k, const string &v) { o << "// " << std::left << std::setw(9) << k << ": " << v << "\n"; };
+    Func f;
+    if (img.funcs.count(a)) f = img.funcs[a];
+    o << "\n" << rule;
+    row("name", funcName(a));
+    if (!f.raw.empty() && f.raw != f.name) row("symbol", f.raw);
+    if (!javaName(f.raw).empty()) row("java", javaName(f.raw));
+    row("address", hex(a) + " (file vaddr " + hex(a - ElfImage::BASE) + ")");
+    row("size", std::to_string(sizeOf(a)) + " bytes, " + std::to_string(insns) + " instructions");
+    row("section", sectionAt(img, a));
+    string flags = f.exported ? "exported" : "local";
+    if (img.machine == 40) flags += f.thumb ? ", thumb" : ", arm";
+    row("flags", flags);
+    std::set<uint64_t> sites = sitesOf(a);
+    row("used at", std::to_string(sites.size()) + " places");
+    for (uint64_t s : sites) {
+      auto it = img.funcs.upper_bound(s);
+      o << "//   " << hex(s) << (it == img.funcs.begin() ? "" : "  in " + std::prev(it)->second.name) << "\n";
+    }
+    row("calls", std::to_string(rs.calls.size()));
+    for (uint64_t c : rs.calls) o << "//   " << hex(c) << "  " << funcName(c) << "\n";
+    vector<string> found;
+    for (auto &r : local) {
+      uint64_t t = r.first;
+      if (!img.within(img.ro, t) || img.within(img.code, t) || img.read(t - 1, 1)) continue;
+      auto next = local.upper_bound(t);  // skip arm64 page addresses (adrp)
+      if (img.machine == 183 && !(t & 0xfff) && next != local.end() && next->first < t + 0x1000) continue;
+      string s = img.cstr(t, 200);
+      bool text = s.size() >= 4;
+      for (unsigned char c : s) text &= (c >= 32 && c < 127) || c == '\n' || c == '\t';
+      if (text) found.push_back(hex(t) + "  \"" + escape(s) + "\"");
+    }
+    row("strings", std::to_string(found.size()));
+    for (auto &s : found) o << "//   " << s << "\n";
+    o << rule;
+    return o.str();
   }
 
   void scan() {
@@ -485,13 +751,14 @@ public:
   static string addrText(uint64_t a) { return ui::paint(ui::ADDR, hex(a)); }
 
   void xrefsTo(uint64_t target) {
-    auto it = refs.find(target);
-    if (it == refs.end()) { cout << ui::paint(ui::DIM, "  no direct references found") << "\n"; return; }
-    for (uint64_t from : it->second) {
+    std::set<uint64_t> sites = sitesOf(target);
+    if (sites.empty()) { cout << ui::paint(ui::DIM, "  no direct references found") << "\n"; return; }
+    for (uint64_t from : sites) {
       auto f = img.funcs.upper_bound(from);
       cout << "  " << addrText(from);
       if (f != img.funcs.begin()) { --f; cout << "  in " << ui::paint(ui::NAME, f->second.name); }
       cout << "\n";
+      if (ui::detail) { cout << "    "; disassemble(from, 1); }
     }
   }
 
@@ -505,9 +772,16 @@ public:
   void list(const string &filter, bool exportsOnly) {
     size_t n = 0;
     for (auto &f : img.funcs) {
-      if (f.second.plt || (exportsOnly && !f.second.exported)) continue;
+      if ((f.second.plt && !ui::detail) || (exportsOnly && !f.second.exported)) continue;
       if (f.second.name.find(filter) == string::npos && f.second.raw.find(filter) == string::npos) continue;
-      cout << addrText(f.first) << "  " << ui::paint(ui::NAME, f.second.name) << "\n";
+      cout << addrText(f.first) << "  ";
+      if (ui::detail) {
+        string flags = string(f.second.exported ? "E" : "-") + (f.second.plt ? "P" : "-") + (f.second.thumb ? "T" : "-");
+        cout << ui::paint(ui::NUM, std::to_string(sizeOf(f.first))) << "B  " << ui::paint(ui::TYPE, flags) << "  "
+             << sectionAt(img, f.first) << "  ";
+      }
+      cout << ui::paint(ui::NAME, f.second.name) << "\n";
+      if (ui::detail && f.second.raw != f.second.name) cout << ui::paint(ui::DIM, "    " + f.second.raw) << "\n";
       n++;
     }
     cout << ui::paint(ui::OK, std::to_string(n) + " functions") << "\n";
@@ -523,6 +797,26 @@ public:
     row("imports  ", std::to_string(img.imports.size()));
     row("natives  ", std::to_string(natives.size()) + " registered");
     row("output   ", libDir(false));
+    if (!ui::detail) return;
+    auto fact = [&](const string &k, const string &v) {
+      row(k + string(k.size() < 9 ? 9 - k.size() : 1, ' '), v);
+    };
+    fact("size", sizeText(img.file.size()) + " (" + std::to_string(img.file.size()) + " bytes)");
+    char crc[16];
+    snprintf(crc, sizeof crc, "%08lx", (unsigned long)::crc32(0, img.file.data(), img.file.size()));
+    fact("crc32", crc);
+    for (auto &f : elfFacts(img)) fact(f.first, f.second);
+    size_t unnamed = 0, local = 0;
+    for (auto &f : img.funcs) {
+      if (f.second.name.compare(0, 4, "FUN_") == 0) unnamed++;
+      else if (!f.second.plt && !f.second.exported) local++;
+    }
+    fact("plt stubs", std::to_string(plt));
+    fact("local", std::to_string(local) + " named, " + std::to_string(unnamed) + " unnamed");
+    fact("data", std::to_string(img.objs.size()) + " named objects");
+    fact("language", img.arch);
+    for (auto &s : stages) fact("time", secsText(s.second) + "  " + s.first);
+    if (!errors.str().empty()) fact("warnings", errors.str());
   }
 
   string libName() const {
@@ -553,24 +847,55 @@ public:
     vector<uint64_t> todo;
     for (auto &f : img.funcs) if (!f.second.plt && img.within(img.code, f.first)) todo.push_back(f.first);
     size_t bad = 0, done = 0, group = todo.size() / 60000 + 1;  // zip holds at most 65535 files
-    string pending, pendingName;
+    string pending, pendingName, skipped;
     bool zipOk = true;
+    Timer total, each;
+    vector<std::pair<double, uint64_t>> slow;
+    uint64_t codeBytes = 0;
+    if (ui::detail) {
+      scan();
+      cout << "exporting " << todo.size() << " functions, limit " << settings.timeout << "s each\n";
+      each.lap();
+    }
     {
-      ui::Bar bar("exporting", todo.size());
-      for (uint64_t a : todo) {
-        if (ui::interrupted) break;
-        string code;
-        try { code = "// " + hex(a) + decompile(a); }
-        catch (std::exception &e) { code = "// " + hex(a) + " failed: " + e.what() + "\n"; bad++; }
-        catch (LowlevelError &e) { code = "// " + hex(a) + " failed: " + e.explain + "\n"; bad++; }
-        if (txt) out << code << "\n";
+      std::unique_ptr<ui::Bar> bar;  // detail mode prints a line per function instead
+      if (!ui::detail) bar.reset(new ui::Bar("exporting", todo.size(), true));
+      isolated(todo, settings.timeout, [&](size_t i, bool ok, const string &text) {
+        uint64_t a = todo[i];
+        string code = "// " + hex(a) + text;
+        if (!ok) {
+          string what = hex(a) + " " + funcName(a) + ": " + text;
+          code = "// " + what + "\n" + listing(a);
+          skipped += what + "\n";
+          bad++;
+        }
+        if (txt) { out << code << "\n"; if (!ok || done % 100 == 0) out.flush(); }
+        codeBytes += code.size();
+        size_t before = z.count();
         if (zip) {
           if (pending.empty()) pendingName = "functions/" + hex(a) + "_" + ui::safeName(img.funcs[a].name) + ".c";
           pending += code;
           if (done % group == group - 1) { zipOk &= z.add(pendingName, pending); pending.clear(); }
         }
-        bar.set(++done);
-      }
+        ++done;
+        if (bar) bar->set(done);
+        if (ui::detail) {
+          double t = each.lap();
+          slow.push_back({t, a});
+          if (isatty(2)) fprintf(stderr, "\r\x1b[K");
+          cout << ui::paint(ui::DIM, "[" + std::to_string(done) + "/" + std::to_string(todo.size()) + "] ")
+               << addrText(a) << "  " << ui::paint(ui::NAME, funcName(a)) << "\n    "
+               << ui::paint(ok ? ui::OK : ui::ERR, ok ? "ok" : text) << "  " << secsText(t) << "  "
+               << sizeText(code.size());
+          if (z.count() > before) cout << "  zip " << sizeText(z.last().second);
+          cout << "\n";
+        }
+      }, [&](size_t i, int secs) {
+        if (secs < 3) return;
+        if (bar) bar->note(funcName(todo[i]).substr(0, 14) + " " + std::to_string(secs) + "s");
+        else if (isatty(2)) fprintf(stderr, "\r\x1b[K... %.30s %ds", funcName(todo[i]).c_str(), secs);
+      });
+      if (ui::detail && isatty(2)) fprintf(stderr, "\r\x1b[K");
     }
     if (zip) {
       if (!pending.empty()) zipOk &= z.add(pendingName, pending);
@@ -578,16 +903,40 @@ public:
       for (auto &f : img.funcs) if (!f.second.plt) fl += hex(f.first) + "  " + f.second.name + "\n";
       for (auto &i : img.imports) im += demangle(i) + "\n";
       for (auto &s : strings("")) st += hex(s.first) + "  " + escape(s.second) + "\n";
-      zipOk &= z.add("functions.txt", fl) && z.add("imports.txt", im) && z.add("strings.txt", st);
+      auto addFile = [&](const string &name, const string &data) {
+        zipOk &= z.add(name, data);
+        if (ui::detail)
+          cout << "zip + " << name << "  " << sizeText(z.last().first) << " -> " << sizeText(z.last().second) << "\n";
+      };
+      if (!skipped.empty()) addFile("skipped.txt", skipped);
+      addFile("functions.txt", fl);
+      addFile("imports.txt", im);
+      addFile("strings.txt", st);
+      if (ui::detail) cout << "zip entries: " << z.count() << "\n";
       zipOk &= z.close();
     }
     if (txt) { out.close(); if (out.fail()) throw std::runtime_error("writing " + txtPath + " failed (storage full?)"); }
     if (!zipOk) throw std::runtime_error("writing " + zipPath + " failed (storage full?)");
     cout << ui::paint(ui::interrupted ? ui::ERR : ui::OK,
                       (ui::interrupted ? "cancelled after " : "exported ") + std::to_string(done) + "/" +
-                          std::to_string(todo.size()) + " functions, " + std::to_string(bad) + " failed") << "\n";
+                          std::to_string(todo.size()) + " functions, " + std::to_string(bad) + " skipped") << "\n";
+    std::istringstream sk(skipped);
+    string line;
+    for (size_t i = 0; (i < 5 || ui::detail) && std::getline(sk, line); i++) cout << ui::paint(ui::DIM, "  skipped " + line) << "\n";
+    if (bad > 5 && !ui::detail) cout << ui::paint(ui::DIM, "  ... all are marked in the output") << "\n";
     if (txt) cout << "  " << ui::paint(ui::STR, txtPath) << "\n";
     if (zip) cout << "  " << ui::paint(ui::STR, zipPath) << "\n";
+    if (!ui::detail) return;
+    auto onDisk = [](const string &p) {
+      struct stat st;
+      return stat(p.c_str(), &st) ? string("?") : sizeText(st.st_size);
+    };
+    if (txt) cout << "txt size  " << onDisk(txtPath) << "\n";
+    if (zip) cout << "zip size  " << onDisk(zipPath) << "\n";
+    cout << "code      " << sizeText(codeBytes) << "\ntime      " << secsText(total.lap()) << "\nslowest:\n";
+    std::sort(slow.rbegin(), slow.rend());
+    for (size_t i = 0; i < slow.size() && i < 10; i++)
+      cout << "  " << secsText(slow[i].first) << "  " << addrText(slow[i].second) << "  " << funcName(slow[i].second) << "\n";
   }
 
   void run(const string &cmd, const string &arg, const string &rest) {
@@ -596,27 +945,55 @@ public:
     else if (cmd == "exports") list(rest, true);
     else if (cmd == "imports") {
       for (auto &s : img.imports)
-        if (s.find(rest) != string::npos) cout << ui::paint(ui::NAME, demangle(s)) << "\n";
+        if (s.find(rest) != string::npos) {
+          cout << ui::paint(ui::NAME, demangle(s)) << "\n";
+          if (!ui::detail) continue;
+          cout << ui::paint(ui::DIM, "    symbol " + s) << "\n";
+          for (auto &f : img.funcs)
+            if (f.second.plt && f.second.raw == s)
+              cout << "    stub " << addrText(f.first) << "  " << sectionAt(img, f.first) << "\n";
+        }
     } else if (cmd == "sections") {
       for (auto &s : img.secs)
         if (s.flags & 2)
+        {
           cout << addrText(ElfImage::BASE + s.addr) << "  " << ui::paint(ui::NUM, hex(s.size)) << "  " << s.name << "\n";
+          if (ui::detail)
+            cout << ui::paint(ui::DIM, string("    ") + (s.flags & 1 ? "W" : "-") + "A" + (s.flags & 4 ? "X" : "-") +
+                                           "  type " + hex(s.type) + "  file off " + hex(s.off) + "  " + sizeText(s.size))
+                 << "\n";
+        }
     } else if (cmd == "strings") {
-      for (auto &s : strings(rest)) cout << addrText(s.first) << "  " << ui::paint(ui::STR, "\"" + escape(s.second) + "\"") << "\n";
+      for (auto &s : strings(rest)) {
+        cout << addrText(s.first) << "  " << ui::paint(ui::STR, "\"" + escape(s.second) + "\"") << "\n";
+        if (ui::detail)
+          cout << ui::paint(ui::DIM, "    " + sectionAt(img, s.first) + ", length " + std::to_string(s.second.size())) << "\n";
+      }
     } else if (cmd == "jni") {
       size_t n = 0;
       for (auto &f : img.funcs)
         if (!f.second.plt && (f.second.raw.compare(0, 5, "Java_") == 0 || f.second.raw.compare(0, 4, "JNI_") == 0))
-          cout << addrText(f.first) << "  " << ui::paint(ui::NAME, f.second.raw) << "\n", n++;
+        {
+          cout << addrText(f.first) << "  " << ui::paint(ui::NAME, f.second.raw) << "\n";
+          n++;
+          if (ui::detail) {
+            if (!javaName(f.second.raw).empty()) cout << "    java " << javaName(f.second.raw) << "\n";
+            cout << ui::paint(ui::DIM, "    " + std::to_string(sizeOf(f.first)) + " bytes in " + sectionAt(img, f.first)) << "\n";
+          }
+        }
       for (auto &v : natives)
         cout << addrText(v.fn) << "  " << ui::paint(ui::NAME, v.name) << ui::paint(ui::TYPE, v.sig) << "  [registered]\n", n++;
       if (!n) cout << ui::paint(ui::DIM, "no JNI functions in this library") << "\n";
-    } else if (cmd == "d" || cmd == "decompile") cout << ui::highlight(decompile(resolve(rest)));
+    } else if (cmd == "d" || cmd == "decompile") {
+      uint64_t a = resolve(rest);
+      if (ui::detail) scan();
+      cout << ui::highlight(decompileOne(a));
+    }
     else if (cmd == "s" || cmd == "disas") {
       std::istringstream in(rest);
       string what; int n = 0;
       in >> what >> n;
-      disassemble(resolve(what), n);
+      disassemble(resolve(what), n, ui::detail);
     } else if (cmd == "xrefs") {
       scan();
       if (arg.compare(0, 4, "str:") == 0) {
@@ -647,6 +1024,7 @@ public:
       if (to.empty()) throw std::runtime_error("usage: rename <func> <newname>");
       uint64_t a = resolve(from);
       global()->removeSymbol(function(a)->getSymbol());
+      if (ui::detail) cout << addrText(a) << "  " << img.funcs[a].name << " -> " << to << "\n";
       img.funcs[a].name = to;
       img.funcs[a].named = true;
       addFunction(a, img.funcs[a]);
@@ -656,14 +1034,21 @@ public:
       if (sp == string::npos) throw std::runtime_error("usage: proto <func> int4 name(char *s);");
       setProto(function(resolve(arg)), rest.substr(sp + 1));
       cout << ui::paint(ui::OK, "prototype set") << "\n";
+      if (ui::detail) {
+        uint64_t a = resolve(arg);
+        cout << addrText(a) << "  " << funcName(a) << "\n  " << rest.substr(sp + 1) << "\n";
+      }
     } else if (cmd == "save") {
       if (rest.empty()) throw std::runtime_error("usage: save <func|0xaddr>");
       uint64_t a = resolve(rest);
-      string code = decompile(a);
-      string path = libDir() + "/" + ui::safeName(img.funcs[a].name) + "_" + hex(a) + ".c";
+      if (ui::detail) scan();
+      string code = decompileOne(a);
+      string path = libDir() + "/" + ui::safeName(funcName(a)) + "_" + hex(a) + ".c";
       std::ofstream out(path);
       if (!(out << "// " << hex(a) << code).flush()) throw std::runtime_error("cannot write " + path);
       cout << ui::paint(ui::OK, "saved ") << ui::paint(ui::STR, path) << "\n";
+      if (ui::detail)
+        cout << "  " << sizeText(code.size()) << ", " << std::count(code.begin(), code.end(), '\n') << " lines\n";
     } else if (cmd == "export") {
       string path = rest.size() > arg.size() ? rest.substr(arg.size() + 1) : "";
       if (arg.empty() || arg == "all" || arg == "both") exportAll(true, true, "");
@@ -685,7 +1070,8 @@ static void help() {
     {"strings [text]", ""}, {"xrefs <func|str:text>", "who uses it"}, {"x <0xaddr> [n]", "hex dump"},
     {"rename <func> <new>", ""}, {"proto <func> <C;>", "set prototype"}, {"save <func>", "save one function"},
     {"export", "all code as txt + zip"}, {"export txt|zip [file]", ""}, {"set", "show settings"},
-    {"set outdir <folder>", "where files go"}, {"set color on|off", ""}, {"quit", ""}};
+    {"set outdir <folder>", "where files go"}, {"set color on|off", ""}, {"set timeout <secs>", "export limit"}, {"set detail on|off", ""},
+    {"detail", "toggle detail mode"}, {"<cmd> --detail", "everything, once"}, {"quit", ""}};
   for (auto &h : H) {
     string c = h[0];
     cout << ui::paint(ui::TYPE, c) << (*h[1] ? string(c.size() < 22 ? 22 - c.size() : 1, ' ') : "")
@@ -702,6 +1088,7 @@ static const Item MENU[] = {
   {"7", "Disassemble", "s", "function or 0xaddr: "}, {"8", "Strings", "strings", "filter (empty = all): "},
   {"9", "Xrefs", "xrefs", "function or str:text: "}, {"10", "Export txt+zip", "export", nullptr},
   {"11", "Save function", "save", "function or 0xaddr: "}, {"12", "Output folder", "set outdir", "folder: "},
+  {"13", "Detail on/off", "detail", nullptr},
   {"h", "Help", "help", nullptr}, {"q", "Quit", "quit", nullptr}};
 
 static void menu() {
@@ -744,17 +1131,20 @@ int main(int argc, char **argv) {
   if (getenv("NO_COLOR")) ui::color = false;
   string lib;
   vector<string> commands;
+  bool detailFlag = false;
   for (int i = 1; i < argc; i++) {
     string a = argv[i];
     if (a == "-h" || a == "--help") {
-      cout << "usage: ghidroid [lib.so] [--no-color] [-c \"command\"]...\n\n";
+      cout << "usage: ghidroid [lib.so] [--detail] [--no-color] [-c \"command\"]...\n\n";
       help();
       return 0;
     } else if (a == "--no-color") ui::color = false;
+    else if (a == "--detail") detailFlag = true;
     else if (a == "-c" && i + 1 < argc) commands.push_back(argv[++i]);
     else lib = a;
   }
   signal(SIGINT, onInterrupt);
+  ui::detail = detailFlag || settings.detail;
   char self[PATH_MAX];
   ssize_t len = readlink("/proc/self/exe", self, sizeof self - 1);
   string dir(self, len > 0 ? len : 0);
@@ -783,6 +1173,15 @@ int main(int argc, char **argv) {
 
   auto execute = [&](string line) {
     ui::interrupted = 0;
+    bool session_detail = ui::detail, once = false;
+    for (size_t at = 0; (at = line.find("--detail", at)) != string::npos;) {
+      bool word = (at == 0 || line[at - 1] == ' ') && (at + 8 == line.size() || line[at + 8] == ' ');
+      if (!word) { at += 8; continue; }
+      line.erase(at ? at - 1 : 0, at ? 9 : 8);
+      once = ui::detail = true;
+      at = 0;
+    }
+    Timer timer;
     std::ofstream redirect;
     std::streambuf *old = nullptr;
     size_t gt = line.rfind(" > ");
@@ -808,6 +1207,13 @@ int main(int argc, char **argv) {
     if (!go || cmd.empty()) {}
     else if (cmd == "help" || cmd == "?" || cmd == "h") help();
     else if (cmd == "menu" || cmd == "m") menu();
+    else if (cmd == "detail") {
+      settings.detail = !session_detail;
+      session_detail = ui::detail = settings.detail;
+      if (!settings.save()) fail("cannot save settings");
+      else cout << ui::paint(ui::OK, string("detail mode ") + (ui::detail ? "on" : "off")) << "\n";
+      once = false;
+    }
     else if (cmd == "open") {
       Session *before = session.get();
       open(rest);
@@ -829,22 +1235,38 @@ int main(int argc, char **argv) {
         ui::color = value == "on";
         if (!settings.save()) fail("cannot save settings");
         else cout << ui::paint(ui::OK, "color " + value) << "\n";
+      } else if (arg == "detail" && (value == "on" || value == "off")) {
+        settings.detail = session_detail = ui::detail = value == "on";
+        once = false;
+        if (!settings.save()) fail("cannot save settings");
+        else cout << ui::paint(ui::OK, "detail mode " + value) << "\n";
+      } else if (arg == "timeout" && atoi(value.c_str()) > 0) {
+        settings.timeout = atoi(value.c_str());
+        if (!settings.save()) fail("cannot save settings");
+        else cout << ui::paint(ui::OK, "timeout " + std::to_string(settings.timeout) + "s") << "\n";
       } else if (arg.empty()) {
         cout << ui::paint(ui::TYPE, "outdir  ") << settings.outdir << "\n"
-             << ui::paint(ui::TYPE, "color   ") << (ui::color ? "on" : "off") << "\n";
-      } else fail("usage: set outdir <folder> | set color on|off");
+             << ui::paint(ui::TYPE, "color   ") << (ui::color ? "on" : "off") << "\n"
+             << ui::paint(ui::TYPE, "timeout ") << settings.timeout << "s\n"
+             << ui::paint(ui::TYPE, "detail  ") << (ui::detail ? "on" : "off") << "\n";
+        if (ui::detail)
+          cout << ui::paint(ui::TYPE, "config  ") << ui::Settings::dir() << "/config\n";
+      } else fail("usage: set outdir <folder> | set color on|off | set timeout <secs> | set detail on|off");
     } else if (!session) fail("open a library first: open <file.so> (or menu option 1)");
     else guard([&]() { session->run(cmd, arg, rest); });
     if (old) {
       cout.rdbuf(old);
       ui::redirecting = false;
     }
+    if (ui::detail && go && !cmd.empty()) cerr << ui::paint(ui::DIM, "(" + secsText(timer.lap()) + ")") << "\n";
+    if (once) ui::detail = session_detail;
     return go;
   };
 
   if (!lib.empty()) open(lib);
   if (!commands.empty()) {
     if (!session && !lib.empty()) return 1;
+    if (session && ui::detail) session->info();
     for (auto &c : commands) execute(c);
     return status;
   }

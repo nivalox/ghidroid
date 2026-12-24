@@ -15,6 +15,7 @@ namespace ui {
 
 inline bool color = true;        // user setting
 inline bool redirecting = false; // output is going to a file
+inline bool detail = false;      // show everything
 inline volatile sig_atomic_t interrupted = 0;
 
 inline const char *TITLE = "1;36", *ADDR = "33", *NAME = "94", *STR = "32", *DIM = "90",
@@ -34,22 +35,35 @@ class Bar {
   std::string label;
   size_t total;
   int last = -1;
-  bool tty = isatty(2);
+  bool tty = isatty(2), counts;
+  size_t at = 0;
+  std::string tail;
 public:
-  Bar(const std::string &l, size_t t) : label(l), total(t ? t : 1) { set(0); }
+  Bar(const std::string &l, size_t t, bool c = false) : label(l), total(t ? t : 1), counts(c) { set(0); }
   void set(size_t n) {
-    int pct = (int)(100 * (n > total ? total : n) / total);
-    if (!tty || pct == last) return;
+    at = n > total ? total : n;
+    draw(counts ? std::to_string(at) + "/" + std::to_string(total) : "");
+  }
+  void note(const std::string &text) { draw(text); }  // e.g. which function is slow
+private:
+  void draw(std::string text) {
+    int pct = (int)(100 * at / total);
+    if (!tty || (pct == last && text == tail)) return;
     last = pct;
-    int width = columns() - (int)label.size() - 9;
+    tail = text;
+    int room = columns() - (int)label.size() - 9;
+    int most = room - 10 > 0 ? room - 10 : 0;  // never wrap the line
+    if ((int)text.size() > most) text.erase(0, text.size() - most);
+    int width = room - (int)text.size() - 1;
     width = width > 28 ? 28 : width < 8 ? 8 : width;
     int fill = width * pct / 100;
     std::string a, b;
     for (int i = 0; i < width; i++) (i < fill ? a : b) += i < fill ? "█" : "░";
     if (color) a = "\x1b[32m" + a + "\x1b[90m", b += "\x1b[0m";
-    fprintf(stderr, "\r\x1b[K%s %s%s %3d%%", label.c_str(), a.c_str(), b.c_str(), pct);
+    fprintf(stderr, "\r\x1b[K%s %s%s %3d%% %s", label.c_str(), a.c_str(), b.c_str(), pct, text.c_str());
     fflush(stderr);
   }
+public:
   ~Bar() { if (tty) { fprintf(stderr, "\r\x1b[K"); fflush(stderr); } }
 };
 
@@ -73,18 +87,23 @@ inline std::string safeName(const std::string &s) {
 
 struct Settings {
   std::string outdir = "~/ghidroid-out";
+  int timeout = 20;  // seconds per function during export
+  bool detail = false;
   static std::string dir() { return expand("~/.config/ghidroid"); }
   void load() {
     std::ifstream in(dir() + "/config");
     for (std::string line; std::getline(in, line);) {
       if (line.compare(0, 7, "outdir=") == 0 && line.size() > 7) outdir = line.substr(7);
       if (line == "color=off") color = false;
+      if (line == "detail=on") detail = true;
+      if (line.compare(0, 8, "timeout=") == 0) timeout = atoi(line.c_str() + 8);
+      if (timeout < 1) timeout = 20;
     }
   }
   bool save() const {
     makeDirs(dir());
     std::ofstream out(dir() + "/config");
-    out << "outdir=" << outdir << "\ncolor=" << (color ? "on" : "off") << "\n";
+    out << "outdir=" << outdir << "\ncolor=" << (color ? "on" : "off") << "\ntimeout=" << timeout << "\ndetail=" << (detail ? "on" : "off") << "\n";
     return (bool)out.flush();
   }
 };
@@ -131,6 +150,10 @@ public:
     entries.push_back(e);
     return (bool)f;
   }
+  std::pair<uint32_t, uint32_t> last() const {  // size, compressed size
+    return entries.empty() ? std::make_pair(0u, 0u) : std::make_pair(entries.back().size, entries.back().csize);
+  }
+  size_t count() const { return entries.size(); }
   bool close() {
     uint32_t start = f.tellp();
     for (auto &e : entries) {
@@ -158,7 +181,11 @@ inline std::string highlight(const std::string &s) {
   while (i < n) {
     size_t j = i + 1;
     char c = s[i];
-    if (s.compare(i, 2, "/*") == 0) {
+    if (s.compare(i, 2, "//") == 0) {
+      j = s.find('\n', i);
+      j = j == std::string::npos ? n : j;
+      o += paint(DIM, s.substr(i, j - i));
+    } else if (s.compare(i, 2, "/*") == 0) {
       j = s.find("*/", i + 2);
       j = j == std::string::npos ? n : j + 2;
       o += paint(DIM, s.substr(i, j - i));

@@ -42,9 +42,20 @@ command's output, and a name containing `/` is used as a path.
     export zip
 
 The zip holds one `.c` file per function plus `functions.txt`, `imports.txt` and
-`strings.txt`. Ctrl-C cancels and keeps what was done.
+`strings.txt`. Ctrl-C cancels and keeps what was done. A function that takes over 20 s, or crashes
+the decompiler, is skipped and written as disassembly (`set timeout 60` to wait longer).
 
 Colors: `set color off`, `--no-color` or `NO_COLOR=1`.
+
+### Detail mode
+
+Add `--detail` to any command (`d foo --detail`, `export --detail`), start with
+`ghidroid --detail`, or keep it on with `set detail on` (menu 13).
+
+- `d`, `save`, `export`: address, size, callers, calls, strings, C code and disassembly with bytes
+- `s`: instruction bytes and p-code
+- `export`: a line per function (time, size, zip size), zip totals and the 10 slowest
+- `info`: segments, dependencies, build id, CRC32, load times
 
 ## What works
 

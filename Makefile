@@ -37,7 +37,8 @@ ghidroid: obj/ghidroid.o $(addprefix obj/,$(addsuffix .o,$(ENGINE)))
 	$(Q)$(CXX) $^ -o $@ -lz
 %.sla: %.slaspec sleighc
 	$(STEP)
-	$(Q)./sleighc $< $@
+	$(Q)./sleighc $< $@ > $@.log 2>&1 || { cat $@.log; exit 1; }
+	@rm -f $@.log
 
 install: all
 	$(Q)mkdir -p $(PREFIX)/share/ghidroid $(PREFIX)/bin
