@@ -2,7 +2,7 @@ ifeq ($(origin CXX),default)
 CXX = c++
 endif
 CXXFLAGS ?= -O2
-FLAGS = -std=c++17 -w -Idecompiler $(CXXFLAGS)
+FLAGS = -std=c++17 -w -Idecompiler -MMD -MP $(CXXFLAGS)
 PREFIX ?= $(if $(TERMUX_VERSION),/data/data/com.termux/files/usr,/usr/local)
 
 ALL := $(basename $(notdir $(wildcard decompiler/*.cc)))
@@ -47,3 +47,5 @@ install: all
 clean:
 	rm -rf obj ghidroid sleighc processors/*/*.sla
 .PHONY: all install clean
+# header dependencies, so plain `make` rebuilds exactly what changed
+-include $(wildcard obj/*.d)

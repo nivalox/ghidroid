@@ -459,8 +459,21 @@ public:
     return describe(a) + s.str() + "\n// disassembly\n" + listing(a);
   }
 
-  // Child process: decompiles todo[from..] and sends each result up the pipe
-  [[noreturn]] void worker(const vector<uint64_t> &todo, size_t from, int fd) {
+  static bool sendAll(int fd, const void *data, size_t n) {
+    const char *p = (const char *)data;
+    while (n) {
+      ssize_t w = ::write(fd, p, n);
+      if (w < 0 && errno == EINTR) continue;
+      if (w <= 0) return false;
+      p += w;
+      n -= w;
+    }
+    return true;
+  }
+
+  // Child process: reads an index into todo from one pipe, sends the result up the other.
+  // One function per process, so output never depends on the worker count or on timing.
+  [[noreturn]] void worker(const vector<uint64_t> &todo, int in, int out) {
     signal(SIGINT, SIG_IGN);  // the parent handles Ctrl-C
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     unsigned long long pages = 0;
@@ -470,12 +483,12 @@ public:
       rlimit lim{(rlim_t)cap, (rlim_t)cap};
       setrlimit(RLIMIT_AS, &lim);
     }
-    for (size_t i = from; i < todo.size(); i++) {
+    uint32_t i;
+    if (::read(in, &i, sizeof i) == (ssize_t)sizeof i) {
       string text;
       char ok = 0;
-      bool spent = false;
       try { text = decompile(todo[i]); ok = 1; }
-      catch (std::bad_alloc &) { text = "ran out of memory"; spent = true; }
+      catch (std::bad_alloc &) { text = "ran out of memory"; }
       catch (std::exception &e) { text = e.what(); }
       catch (LowlevelError &e) { text = e.explain; }
       catch (DecoderError &e) { text = e.explain; }
@@ -483,76 +496,174 @@ public:
       string msg(1, ok);
       msg.append((const char *)&len, sizeof len);
       msg += text;
-      for (size_t sent = 0; sent < msg.size();) {
-        ssize_t n = ::write(fd, msg.data() + sent, msg.size() - sent);
-        if (n <= 0) _exit(1);
-        sent += n;
-      }
-      if (spent) _exit(3);  // ask for a fresh process
+      if (!sendAll(out, msg.data(), msg.size())) _exit(1);
     }
     _exit(0);
   }
 
-  // Runs the decompiler in a child, so a hang or crash costs one function, not the session.
-  // limit is seconds per function (0 = none).
-  void isolated(const vector<uint64_t> &todo, int limit,
-                const std::function<void(size_t, bool, const string &)> &emit,
+  struct Worker {
+    pid_t pid = -1;
+    int in = -1, out = -1;  // parent's ends: jobs go to in, results come from out
+    long job = -1;          // index into todo, -1 when idle
+    string buf;
+    std::chrono::steady_clock::time_point start;
+    double cpuStart = 0;
+    // CPU seconds used by the child, or -1 if the system will not say
+    double cpu() const {
+      clockid_t id;
+      timespec t;
+      if (clock_getcpuclockid(pid, &id) || clock_gettime(id, &t)) return -1;
+      return t.tv_sec + t.tv_nsec / 1e9;
+    }
+    // Closes the pipes and reaps the child; returns its wait status
+    int stop(bool force) {
+      int status = 0;
+      if (pid < 0) return status;
+      if (force) ::kill(pid, SIGKILL);
+      ::close(in);
+      ::close(out);
+      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      pid = -1;
+      job = -1;
+      buf.clear();
+      return status;
+    }
+    ~Worker() { stop(true); }
+  };
+
+  void spawn(Worker &w, const vector<Worker> &all, const vector<uint64_t> &todo) {
+    int to[2], from[2];
+    if (pipe(to)) throw std::runtime_error("cannot create a pipe");
+    if (pipe(from)) {
+      ::close(to[0]);
+      ::close(to[1]);
+      throw std::runtime_error("cannot create a pipe");
+    }
+    cout.flush();
+    pid_t pid = fork();
+    if (pid == 0) {
+      for (auto &o : all)  // drop the other workers' pipes, or they never see end of file
+        if (o.pid >= 0) { ::close(o.in); ::close(o.out); }
+      ::close(to[1]);
+      ::close(from[0]);
+      worker(todo, to[0], from[1]);
+    }
+    ::close(to[0]);
+    ::close(from[1]);
+    if (pid < 0) {
+      ::close(to[1]);
+      ::close(from[0]);
+      throw std::runtime_error("cannot start a worker process");
+    }
+    w.pid = pid;
+    w.in = to[1];
+    w.out = from[0];
+  }
+
+  // Runs the decompiler in up to `jobs` child processes, so a hang or crash costs one function,
+  // not the session. Results are emitted in todo order. limit is seconds per function (0 = none).
+  void isolated(const vector<uint64_t> &todo, int limit, int jobs,
+                const std::function<void(size_t, bool, const string &, double)> &emit,
                 const std::function<void(size_t, int)> &waiting) {
     using clock = std::chrono::steady_clock;
-    size_t next = 0;
-    while (next < todo.size() && !ui::interrupted) {
-      int fd[2];
-      if (pipe(fd)) throw std::runtime_error("cannot create a pipe");
-      cout.flush();
-      pid_t pid = fork();
-      if (pid < 0) {
-        ::close(fd[0]);
-        ::close(fd[1]);
-        throw std::runtime_error("cannot start a worker process");
+    struct Result { bool ok; string text; double secs; };
+    struct IgnorePipe {  // a dead worker must not take the parent with it
+      void (*old)(int) = signal(SIGPIPE, SIG_IGN);
+      ~IgnorePipe() { signal(SIGPIPE, old); }
+    } ignorePipe;
+    vector<Worker> pool(std::max<size_t>(1, std::min<size_t>(jobs, todo.size())));
+    std::map<size_t, Result> ready;  // finished, waiting for earlier functions
+    std::set<size_t> retry, retried;
+    size_t next = 0, done = 0, width = pool.size();
+    auto since = [](clock::time_point t) { return std::chrono::duration<double>(clock::now() - t).count(); };
+    auto failed = [&](Worker &w, const string &why) { ready[w.job] = {false, why, since(w.start)}; };
+    while (done < todo.size() && !ui::interrupted) {
+      size_t busy = 0;
+      for (auto &w : pool) busy += w.job >= 0;
+      for (auto &w : pool) {
+        if (busy >= width || (retry.empty() && next >= todo.size())) break;
+        if (w.job >= 0) continue;
+        if (w.pid < 0) spawn(w, pool, todo);
+        uint32_t i;
+        if (!retry.empty()) { i = *retry.begin(); retry.erase(retry.begin()); }
+        else i = next++;
+        w.job = i;
+        w.start = clock::now();
+        w.cpuStart = w.cpu();
+        sendAll(w.in, &i, sizeof i);  // a failure shows up as end of file below
+        busy++;
       }
-      if (pid == 0) {
-        ::close(fd[0]);
-        worker(todo, next, fd[1]);
-      }
-      ::close(fd[1]);
-      string buf;
-      auto start = clock::now();
-      bool timedOut = false;
-      while (next < todo.size() && !ui::interrupted) {
-        pollfd p{fd[0], POLLIN, 0};
-        if (poll(&p, 1, 200) > 0) {
+      vector<pollfd> fds;
+      for (auto &w : pool) fds.push_back({w.job >= 0 ? w.out : -1, POLLIN, 0});
+      poll(fds.data(), fds.size(), 200);
+      for (size_t k = 0; k < pool.size(); k++) {
+        Worker &w = pool[k];
+        if (w.job < 0) continue;
+        if (fds[k].revents) {
           char chunk[65536];
-          ssize_t n = ::read(fd[0], chunk, sizeof chunk);
-          if (n == 0 || (n < 0 && errno != EINTR)) break;  // worker ended
-          if (n > 0) buf.append(chunk, n);
+          ssize_t n = ::read(w.out, chunk, sizeof chunk);
+          if (n > 0) w.buf.append(chunk, n);
           uint32_t len;
-          while (buf.size() >= 1 + sizeof len) {
-            memcpy(&len, &buf[1], sizeof len);
-            if (buf.size() < 1 + sizeof len + len) break;
-            emit(next++, buf[0], buf.substr(1 + sizeof len, len));
-            buf.erase(0, 1 + sizeof len + len);
-            start = clock::now();
+          if (w.buf.size() >= 1 + sizeof len) {
+            memcpy(&len, &w.buf[1], sizeof len);
+            if (w.buf.size() >= 1 + sizeof len + len) {
+              ready[w.job] = {w.buf[0] != 0, w.buf.substr(1 + sizeof len, len), since(w.start)};
+              w.stop(false);
+              continue;
+            }
+          }
+          if (n == 0 || (n < 0 && errno != EINTR)) {  // worker died
+            size_t i = w.job;
+            string why = "the decompiler crashed";
+            double secs = since(w.start);
+            int status = w.stop(false);
+            // SIGKILL that we did not send is usually Android reclaiming memory: retry with fewer
+            if (WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL && retried.insert(i).second) {
+              retry.insert(i);
+              if (width > 1) width--;
+            } else ready[i] = {false, why, secs};
+            continue;
           }
         }
-        int secs = std::chrono::duration_cast<std::chrono::seconds>(clock::now() - start).count();
-        if (next >= todo.size()) break;
-        if (limit && secs >= limit) { timedOut = true; break; }
-        waiting(next, secs);
+        // the limit counts CPU time, so sharing or throttled cores do not cause skips
+        double used = w.cpuStart < 0 ? -1 : w.cpu() - w.cpuStart;
+        if (limit && (used < 0 ? since(w.start) >= limit : used >= limit || since(w.start) >= limit * 10.0)) {
+          failed(w, "took longer than " + std::to_string(limit) + " s");
+          w.stop(true);
+        }
       }
-      if (timedOut || ui::interrupted) ::kill(pid, SIGKILL);
-      ::close(fd[0]);
-      int status = 0;
-      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-      if (ui::interrupted || next >= todo.size()) break;
-      if (timedOut) emit(next++, false, "took longer than " + std::to_string(limit) + " s");
-      else if (!(WIFEXITED(status) && WEXITSTATUS(status) == 3)) emit(next++, false, "the decompiler crashed");
+      for (auto it = ready.find(done); it != ready.end(); it = ready.find(done)) {
+        emit(done++, it->second.ok, it->second.text, it->second.secs);
+        ready.erase(it);
+      }
+      for (auto &w : pool)
+        if (w.job == (long)done) waiting(done, (int)since(w.start));
     }
+    // after Ctrl-C, keep whatever finished out of order
+    for (auto &r : ready) emit(r.first, r.second.ok, r.second.text, r.second.secs);
+  }
+
+  // Worker count: the setting, or one per core as far as free memory allows
+  static int jobCount() {
+    if (settings.jobs > 0) return settings.jobs;
+    long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    std::ifstream in("/proc/meminfo");
+    string key, unit;
+    unsigned long long kb = 0;
+    while (in >> key >> kb) {
+      if (key == "MemAvailable:") {
+        cores = std::min<long>(cores, kb / (256 * 1024));
+        break;
+      }
+      std::getline(in, unit);
+    }
+    return (int)std::max<long>(1, std::min<long>(cores, 32));
   }
 
   string decompileOne(uint64_t a) {
     string text;
     bool ok = false, noted = false;
-    isolated({a}, 0, [&](size_t, bool good, const string &t) { ok = good; text = t; },
+    isolated({a}, 0, 1, [&](size_t, bool good, const string &t, double) { ok = good; text = t; },
              [&](size_t, int secs) {
                if (secs < 2 || !isatty(2)) return;
                fprintf(stderr, "\r\x1b[Kdecompiling %ds (Ctrl-C cancels)", secs);
@@ -849,18 +960,18 @@ public:
     size_t bad = 0, done = 0, group = todo.size() / 60000 + 1;  // zip holds at most 65535 files
     string pending, pendingName, skipped;
     bool zipOk = true;
-    Timer total, each;
+    Timer total;
+    int jobs = jobCount();
     vector<std::pair<double, uint64_t>> slow;
     uint64_t codeBytes = 0;
     if (ui::detail) {
       scan();
-      cout << "exporting " << todo.size() << " functions, limit " << settings.timeout << "s each\n";
-      each.lap();
+      cout << "exporting " << todo.size() << " functions, " << jobs << " workers, limit " << settings.timeout << "s each\n";
     }
     {
       std::unique_ptr<ui::Bar> bar;  // detail mode prints a line per function instead
-      if (!ui::detail) bar.reset(new ui::Bar("exporting", todo.size(), true));
-      isolated(todo, settings.timeout, [&](size_t i, bool ok, const string &text) {
+      if (!ui::detail) bar.reset(new ui::Bar("exporting x" + std::to_string(jobs), todo.size(), true));
+      isolated(todo, settings.timeout, jobs, [&](size_t i, bool ok, const string &text, double t) {
         uint64_t a = todo[i];
         string code = "// " + hex(a) + text;
         if (!ok) {
@@ -880,7 +991,6 @@ public:
         ++done;
         if (bar) bar->set(done);
         if (ui::detail) {
-          double t = each.lap();
           slow.push_back({t, a});
           if (isatty(2)) fprintf(stderr, "\r\x1b[K");
           cout << ui::paint(ui::DIM, "[" + std::to_string(done) + "/" + std::to_string(todo.size()) + "] ")
@@ -1070,7 +1180,7 @@ static void help() {
     {"strings [text]", ""}, {"xrefs <func|str:text>", "who uses it"}, {"x <0xaddr> [n]", "hex dump"},
     {"rename <func> <new>", ""}, {"proto <func> <C;>", "set prototype"}, {"save <func>", "save one function"},
     {"export", "all code as txt + zip"}, {"export txt|zip [file]", ""}, {"set", "show settings"},
-    {"set outdir <folder>", "where files go"}, {"set color on|off", ""}, {"set timeout <secs>", "export limit"}, {"set detail on|off", ""},
+    {"set outdir <folder>", "where files go"}, {"set color on|off", ""}, {"set timeout <secs>", "export limit"}, {"set jobs <n|auto>", "export workers"}, {"set detail on|off", ""},
     {"detail", "toggle detail mode"}, {"<cmd> --detail", "everything, once"}, {"quit", ""}};
   for (auto &h : H) {
     string c = h[0];
@@ -1244,14 +1354,19 @@ int main(int argc, char **argv) {
         settings.timeout = atoi(value.c_str());
         if (!settings.save()) fail("cannot save settings");
         else cout << ui::paint(ui::OK, "timeout " + std::to_string(settings.timeout) + "s") << "\n";
+      } else if (arg == "jobs" && (value == "auto" || (atoi(value.c_str()) > 0 && atoi(value.c_str()) <= 32))) {
+        settings.jobs = value == "auto" ? 0 : atoi(value.c_str());
+        if (!settings.save()) fail("cannot save settings");
+        else cout << ui::paint(ui::OK, "jobs " + value) << "\n";
       } else if (arg.empty()) {
         cout << ui::paint(ui::TYPE, "outdir  ") << settings.outdir << "\n"
              << ui::paint(ui::TYPE, "color   ") << (ui::color ? "on" : "off") << "\n"
              << ui::paint(ui::TYPE, "timeout ") << settings.timeout << "s\n"
-             << ui::paint(ui::TYPE, "detail  ") << (ui::detail ? "on" : "off") << "\n";
+             << ui::paint(ui::TYPE, "detail  ") << (ui::detail ? "on" : "off") << "\n"
+             << ui::paint(ui::TYPE, "jobs    ") << (settings.jobs ? std::to_string(settings.jobs) : "auto") << "\n";
         if (ui::detail)
           cout << ui::paint(ui::TYPE, "config  ") << ui::Settings::dir() << "/config\n";
-      } else fail("usage: set outdir <folder> | set color on|off | set timeout <secs> | set detail on|off");
+      } else fail("usage: set outdir <folder> | set color on|off | set timeout <secs> | set jobs <n|auto> | set detail on|off");
     } else if (!session) fail("open a library first: open <file.so> (or menu option 1)");
     else guard([&]() { session->run(cmd, arg, rest); });
     if (old) {

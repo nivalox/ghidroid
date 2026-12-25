@@ -89,6 +89,7 @@ struct Settings {
   std::string outdir = "~/ghidroid-out";
   int timeout = 20;  // seconds per function during export
   bool detail = false;
+  int jobs = 0;      // export workers, 0 = auto
   static std::string dir() { return expand("~/.config/ghidroid"); }
   void load() {
     std::ifstream in(dir() + "/config");
@@ -98,12 +99,14 @@ struct Settings {
       if (line == "detail=on") detail = true;
       if (line.compare(0, 8, "timeout=") == 0) timeout = atoi(line.c_str() + 8);
       if (timeout < 1) timeout = 20;
+      if (line.compare(0, 5, "jobs=") == 0) jobs = atoi(line.c_str() + 5);
+      if (jobs < 0 || jobs > 32) jobs = 0;
     }
   }
   bool save() const {
     makeDirs(dir());
     std::ofstream out(dir() + "/config");
-    out << "outdir=" << outdir << "\ncolor=" << (color ? "on" : "off") << "\ntimeout=" << timeout << "\ndetail=" << (detail ? "on" : "off") << "\n";
+    out << "outdir=" << outdir << "\ncolor=" << (color ? "on" : "off") << "\ntimeout=" << timeout << "\ndetail=" << (detail ? "on" : "off") << "\njobs=" << jobs << "\n";
     return (bool)out.flush();
   }
 };

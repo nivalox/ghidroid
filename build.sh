@@ -22,14 +22,29 @@ fi
 say() { printf '%s==>%s %s\n' "$C" "$N" "$1"; }
 
 printf '\n%s  GHIDROID%s %sbuild%s\n\n' "$C" "$N" "$D" "$N"
-# Each compile job can need several hundred MB, so keep parallelism modest.
-JOBS=${JOBS:-2}
+# One compile job per core, as far as free memory allows (about 500 MB each).
+if [ -z "$JOBS" ]; then
+  JOBS=$(nproc 2>/dev/null || echo 2)
+  avail=$(awk '/^MemAvailable:/ {print int($2 / 512000)}' /proc/meminfo 2>/dev/null)
+  if [ -n "$avail" ] && [ "$avail" -lt "$JOBS" ]; then JOBS=$avail; fi
+  [ "$JOBS" -ge 1 ] || JOBS=1
+fi
+# True if Android or the kernel killed a compiler, which fewer jobs can fix
+killed() { grep -qiE 'killed|out of memory|cannot allocate' "$LOG"; }
 LOG=build.log
 : > "$LOG"
 
 if [ -z "$SIMPLE" ]; then
   if [ -n "$TERMUX_VERSION" ]; then say "installing packages"; pkg install -y clang make zlib; fi
-  say "compiling"; make -j"$JOBS"
+  say "compiling with $JOBS jobs"
+  set +e
+  make -j"$JOBS" 2>&1 | tee "$LOG"
+  status=${PIPESTATUS[0]}
+  set -e
+  if [ "$status" != 0 ]; then
+    [ "$JOBS" -gt 1 ] && killed || exit "$status"
+    say "out of memory, continuing with 1 job"; make -j1
+  fi
   say "installing"; make install
   printf '\n%sDone.%s Run: %sghidroid%s\n' "$G" "$N" "$Y" "$N"
   exit 0
@@ -82,6 +97,10 @@ while true; do
   # markers are printed when a step starts, so the last one is not finished yet
   done_steps=$((done_steps - 1)); bar; done_steps=$((done_steps + 1))
 done < <(make SIMPLE=1 -j"$JOBS" 2>&1; echo "@@RC $?")
+if [ "$rc" != 0 ] && [ "$JOBS" -gt 1 ] && killed; then
+  label="retrying x1"; bar
+  make SIMPLE=1 -j1 >>"$LOG" 2>&1 && rc=0
+fi
 [ "$rc" = 0 ] || failed
 
 label="installing"; bar

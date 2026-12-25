@@ -15,7 +15,14 @@ if Android kills the compiler for using too much memory.
 
 To update:
 
-    cd ~/ghidroid && git pull && make clean && bash build.sh --simplified
+    cd ~/ghidroid && git pull && bash build.sh --simplified
+
+## Speed
+
+Build and export both use every core that free memory allows. Override with
+`JOBS=4 bash build.sh` or, inside ghidroid, `set jobs 4` (`set jobs auto` to reset).
+After editing code, just rerun `bash build.sh`: only changed files are recompiled.
+Avoid `make clean`, which forces a full rebuild.
 
 ## Use
 
