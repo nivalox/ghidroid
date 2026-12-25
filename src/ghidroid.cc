@@ -59,6 +59,7 @@ struct PcodeText : public PcodeEmit {
 };
 
 static ui::Settings settings;
+static int jobsFlag = 0;  // -j on the command line, this run only
 
 class ElfLoader : public LoadImage {
 public:
@@ -471,8 +472,8 @@ public:
     return true;
   }
 
-  // Child process: reads an index into todo from one pipe, sends the result up the other.
-  // One function per process, so output never depends on the worker count or on timing.
+  // Child process: reads a range of todo from one pipe, sends each result up the other.
+  // Ranges are fixed, so output does not depend on the worker count or on timing.
   [[noreturn]] void worker(const vector<uint64_t> &todo, int in, int out) {
     signal(SIGINT, SIG_IGN);  // the parent handles Ctrl-C
     prctl(PR_SET_PDEATHSIG, SIGKILL);
@@ -483,12 +484,14 @@ public:
       rlimit lim{(rlim_t)cap, (rlim_t)cap};
       setrlimit(RLIMIT_AS, &lim);
     }
-    uint32_t i;
-    if (::read(in, &i, sizeof i) == (ssize_t)sizeof i) {
+    uint32_t range[2];  // first, one past last
+    if (::read(in, range, sizeof range) != (ssize_t)sizeof range) _exit(0);
+    for (uint32_t i = range[0]; i < range[1]; i++) {
       string text;
       char ok = 0;
+      bool spent = false;
       try { text = decompile(todo[i]); ok = 1; }
-      catch (std::bad_alloc &) { text = "ran out of memory"; }
+      catch (std::bad_alloc &) { text = "ran out of memory"; spent = true; }
       catch (std::exception &e) { text = e.what(); }
       catch (LowlevelError &e) { text = e.explain; }
       catch (DecoderError &e) { text = e.explain; }
@@ -497,6 +500,7 @@ public:
       msg.append((const char *)&len, sizeof len);
       msg += text;
       if (!sendAll(out, msg.data(), msg.size())) _exit(1);
+      if (spent) break;  // the rest goes to a fresh process
     }
     _exit(0);
   }
@@ -504,7 +508,8 @@ public:
   struct Worker {
     pid_t pid = -1;
     int in = -1, out = -1;  // parent's ends: jobs go to in, results come from out
-    long job = -1;          // index into todo, -1 when idle
+    long job = -1;          // index into todo being worked on, -1 when idle
+    size_t end = 0;         // one past the last index of its range
     string buf;
     std::chrono::steady_clock::time_point start;
     double cpuStart = 0;
@@ -573,24 +578,27 @@ public:
     } ignorePipe;
     vector<Worker> pool(std::max<size_t>(1, std::min<size_t>(jobs, todo.size())));
     std::map<size_t, Result> ready;  // finished, waiting for earlier functions
-    std::set<size_t> retry, retried;
-    size_t next = 0, done = 0, width = pool.size();
+    std::map<size_t, size_t> queue;  // ranges still to do: first -> one past last
+    // one process per 64 functions: forking a huge library for each one is slow
+    for (size_t i = 0; i < todo.size(); i += 64) queue[i] = std::min(i + 64, todo.size());
+    std::set<size_t> retried;
+    size_t done = 0, width = pool.size();
     auto since = [](clock::time_point t) { return std::chrono::duration<double>(clock::now() - t).count(); };
     auto failed = [&](Worker &w, const string &why) { ready[w.job] = {false, why, since(w.start)}; };
     while (done < todo.size() && !ui::interrupted) {
       size_t busy = 0;
       for (auto &w : pool) busy += w.job >= 0;
       for (auto &w : pool) {
-        if (busy >= width || (retry.empty() && next >= todo.size())) break;
+        if (busy >= width || queue.empty()) break;
         if (w.job >= 0) continue;
-        if (w.pid < 0) spawn(w, pool, todo);
-        uint32_t i;
-        if (!retry.empty()) { i = *retry.begin(); retry.erase(retry.begin()); }
-        else i = next++;
-        w.job = i;
+        spawn(w, pool, todo);
+        uint32_t range[2] = {(uint32_t)queue.begin()->first, (uint32_t)queue.begin()->second};
+        queue.erase(queue.begin());
+        w.job = range[0];
+        w.end = range[1];
         w.start = clock::now();
         w.cpuStart = w.cpu();
-        sendAll(w.in, &i, sizeof i);  // a failure shows up as end of file below
+        sendAll(w.in, range, sizeof range);  // a failure shows up as end of file below
         busy++;
       }
       vector<pollfd> fds;
@@ -604,24 +612,30 @@ public:
           ssize_t n = ::read(w.out, chunk, sizeof chunk);
           if (n > 0) w.buf.append(chunk, n);
           uint32_t len;
-          if (w.buf.size() >= 1 + sizeof len) {
+          while (w.job >= 0 && w.buf.size() >= 1 + sizeof len) {
             memcpy(&len, &w.buf[1], sizeof len);
-            if (w.buf.size() >= 1 + sizeof len + len) {
-              ready[w.job] = {w.buf[0] != 0, w.buf.substr(1 + sizeof len, len), since(w.start)};
-              w.stop(false);
-              continue;
-            }
+            if (w.buf.size() < 1 + sizeof len + len) break;
+            ready[w.job] = {w.buf[0] != 0, w.buf.substr(1 + sizeof len, len), since(w.start)};
+            w.buf.erase(0, 1 + sizeof len + len);
+            w.start = clock::now();
+            w.cpuStart = w.cpu();
+            if (++w.job == (long)w.end) w.stop(false);
           }
-          if (n == 0 || (n < 0 && errno != EINTR)) {  // worker died
-            size_t i = w.job;
+          if (w.job < 0) continue;
+          if (n == 0 || (n < 0 && errno != EINTR)) {  // worker ended early
+            size_t i = w.job, end = w.end;
             string why = "the decompiler crashed";
             double secs = since(w.start);
             int status = w.stop(false);
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 0) queue[i] = end;  // out of memory
             // SIGKILL that we did not send is usually Android reclaiming memory: retry with fewer
-            if (WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL && retried.insert(i).second) {
-              retry.insert(i);
+            else if (WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL && retried.insert(i).second) {
+              queue[i] = end;
               if (width > 1) width--;
-            } else ready[i] = {false, why, secs};
+            } else {
+              ready[i] = {false, why, secs};
+              if (i + 1 < end) queue[i + 1] = end;
+            }
             continue;
           }
         }
@@ -629,6 +643,7 @@ public:
         double used = w.cpuStart < 0 ? -1 : w.cpu() - w.cpuStart;
         if (limit && (used < 0 ? since(w.start) >= limit : used >= limit || since(w.start) >= limit * 10.0)) {
           failed(w, "took longer than " + std::to_string(limit) + " s");
+          if (w.job + 1 < (long)w.end) queue[w.job + 1] = w.end;
           w.stop(true);
         }
       }
@@ -645,6 +660,7 @@ public:
 
   // Worker count: the setting, or one per core as far as free memory allows
   static int jobCount() {
+    if (jobsFlag > 0) return jobsFlag;
     if (settings.jobs > 0) return settings.jobs;
     long cores = sysconf(_SC_NPROCESSORS_ONLN);
     std::ifstream in("/proc/meminfo");
@@ -1245,11 +1261,15 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     string a = argv[i];
     if (a == "-h" || a == "--help") {
-      cout << "usage: ghidroid [lib.so] [--detail] [--no-color] [-c \"command\"]...\n\n";
+      cout << "usage: ghidroid [lib.so] [-j workers] [--detail] [--no-color] [-c \"command\"]...\n\n";
       help();
       return 0;
     } else if (a == "--no-color") ui::color = false;
     else if (a == "--detail") detailFlag = true;
+    else if ((a == "-j" || a == "--jobs") && i + 1 < argc) {
+      jobsFlag = atoi(argv[++i]);
+      if (jobsFlag < 1 || jobsFlag > 32) { cerr << "-j takes 1 to 32\n"; return 1; }
+    }
     else if (a == "-c" && i + 1 < argc) commands.push_back(argv[++i]);
     else lib = a;
   }
@@ -1356,6 +1376,7 @@ int main(int argc, char **argv) {
         else cout << ui::paint(ui::OK, "timeout " + std::to_string(settings.timeout) + "s") << "\n";
       } else if (arg == "jobs" && (value == "auto" || (atoi(value.c_str()) > 0 && atoi(value.c_str()) <= 32))) {
         settings.jobs = value == "auto" ? 0 : atoi(value.c_str());
+        jobsFlag = 0;
         if (!settings.save()) fail("cannot save settings");
         else cout << ui::paint(ui::OK, "jobs " + value) << "\n";
       } else if (arg.empty()) {

@@ -20,7 +20,7 @@ To update:
 ## Speed
 
 Build and export both use every core that free memory allows. Override with
-`JOBS=4 bash build.sh` or, inside ghidroid, `set jobs 4` (`set jobs auto` to reset).
+`JOBS=4 bash build.sh` or, inside ghidroid, `set jobs 4` (`set jobs auto` to reset), or `ghidroid lib.so -j 4` for one run.
 After editing code, just rerun `bash build.sh`: only changed files are recompiled.
 Avoid `make clean`, which forces a full rebuild.
 
